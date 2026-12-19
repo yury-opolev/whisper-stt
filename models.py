@@ -23,3 +23,7 @@ class InfoResponse(BaseModel):
     device: str
     modelLoaded: bool = True
     loadError: str | None = None
+    busy: bool = False
+    queueDepth: int = 0
+    inferenceAgeSeconds: float | None = None
+    fatalError: str | None = None

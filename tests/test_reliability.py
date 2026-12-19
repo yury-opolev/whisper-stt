@@ -1,0 +1,345 @@
+import asyncio
+import importlib.util
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+from types import SimpleNamespace
+
+os.environ["WHISPER_ENGINE"] = "echo"
+
+import httpx  # noqa: E402
+import pytest  # noqa: E402
+
+import app as app_module  # noqa: E402
+from engine import is_fatal_cuda_error, is_out_of_memory  # noqa: E402
+from inference import ClientDisconnected, InferenceScheduler, Overloaded, QueueExpired  # noqa: E402
+
+OCTET = {"content-type": "application/octet-stream"}
+
+
+class BlockingEngine:
+    device = "cuda"
+    model_loaded = True
+    load_error = None
+    healthy = True
+    fatal_error = None
+
+    def __init__(self):
+        self.release = threading.Event()
+        self.started = threading.Event()
+        self.calls = 0
+
+    def transcribe(self, pcm, language, prompt):
+        self.calls += 1
+        self.started.set()
+        assert self.release.wait(10)
+        return "ok"
+
+    def transcribe_detailed(self, pcm, language, prompt):
+        return self.transcribe(pcm, language, prompt), []
+
+
+async def _wait_for(predicate, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < end, "condition not reached"
+        await asyncio.sleep(0.01)
+
+
+def _install(engine, **kwargs):
+    app_module.engine = engine
+    app_module.scheduler = InferenceScheduler(**kwargs)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://t")
+
+
+def test_health_responds_while_inference_is_blocked():
+    async def scenario():
+        eng = BlockingEngine()
+        async with _install(eng) as client:
+            task = asyncio.create_task(client.post("/v1/transcribe", content=b"\x01\x00", headers=OCTET))
+            await _wait_for(eng.started.is_set)
+            health = await asyncio.wait_for(client.get("/health"), 1)
+            info = await asyncio.wait_for(client.get("/info"), 1)
+            assert health.status_code == 200
+            assert health.json()["busy"] is True
+            assert health.json()["queueDepth"] == 0
+            assert health.json()["inferenceAgeSeconds"] >= 0
+            assert info.json()["busy"] is True
+            eng.release.set()
+            assert (await task).json() == {"text": "ok"}
+
+    asyncio.run(scenario())
+
+
+def test_overload_returns_429_after_one_running_and_three_waiting():
+    async def scenario():
+        eng = BlockingEngine()
+        async with _install(eng) as client:
+            tasks = [
+                asyncio.create_task(client.post("/v1/transcribe", content=b"\x01\x00", headers=OCTET))
+                for _ in range(4)
+            ]
+            await _wait_for(lambda: app_module.scheduler.snapshot()["queueDepth"] == 3)
+            rejected = await client.post("/v1/transcribe", content=b"\x01\x00", headers=OCTET)
+            assert rejected.status_code == 429
+            health = await client.get("/health")
+            assert health.status_code == 200
+            eng.release.set()
+            assert [(await t).status_code for t in tasks] == [200] * 4
+            assert eng.calls == 4
+            assert app_module.scheduler.snapshot()["busy"] is False
+
+    asyncio.run(scenario())
+
+
+def test_queued_cancelled_and_disconnected_requests_are_skipped():
+    async def scenario():
+        sched = InferenceScheduler()
+        gate, started, ran = threading.Event(), threading.Event(), []
+
+        def blocker():
+            started.set()
+            gate.wait(10)
+
+        first = asyncio.create_task(sched.run(blocker))
+        await _wait_for(started.is_set)
+
+        async def gone():
+            return True
+
+        cancelled = asyncio.create_task(sched.run(lambda: ran.append("cancelled")))
+        disconnected = asyncio.create_task(sched.run(lambda: ran.append("disc"), gone))
+        survivor = asyncio.create_task(sched.run(lambda: ran.append("survivor") or "done"))
+        await _wait_for(lambda: sched.snapshot()["queueDepth"] == 3)
+        cancelled.cancel()
+        with pytest.raises(ClientDisconnected):
+            await disconnected
+        gate.set()
+        await first
+        assert await survivor == "done"
+        assert ran == ["survivor"]
+        assert sched.snapshot() == {"busy": False, "queueDepth": 0, "inferenceAgeSeconds": None}
+
+    asyncio.run(scenario())
+
+
+def test_expired_queued_request_is_skipped():
+    async def scenario():
+        now = [0.0]
+        sched = InferenceScheduler(queue_budget_seconds=30, clock=lambda: now[0])
+        gate, started, ran = threading.Event(), threading.Event(), []
+
+        def blocker():
+            started.set()
+            gate.wait(10)
+
+        first = asyncio.create_task(sched.run(blocker))
+        await _wait_for(started.is_set)
+        stale = asyncio.create_task(sched.run(lambda: ran.append("stale")))
+        await _wait_for(lambda: sched.snapshot()["queueDepth"] == 1)
+        now[0] = 31.0
+        try:
+            with pytest.raises(QueueExpired):
+                await asyncio.wait_for(stale, 1)
+        finally:
+            gate.set()
+            await first
+        assert ran == []
+
+    asyncio.run(scenario())
+
+
+def test_cancelled_running_request_keeps_its_slot_until_work_ends():
+    async def scenario():
+        sched = InferenceScheduler(max_waiting=0)
+        gate, started = threading.Event(), threading.Event()
+
+        def blocker():
+            started.set()
+            gate.wait(10)
+
+        running = asyncio.create_task(sched.run(blocker))
+        await _wait_for(started.is_set)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert sched.snapshot()["busy"] is True
+        with pytest.raises(Overloaded):
+            await sched.run(lambda: None)
+        gate.set()
+        await _wait_for(lambda: not sched.snapshot()["busy"])
+        assert await sched.run(lambda: "free") == "free"
+
+    asyncio.run(scenario())
+
+
+def test_failed_job_cleans_up_busy_state():
+    async def scenario():
+        sched = InferenceScheduler()
+
+        def boom():
+            raise RuntimeError("bad")
+
+        with pytest.raises(RuntimeError):
+            await sched.run(boom)
+        assert sched.snapshot() == {"busy": False, "queueDepth": 0, "inferenceAgeSeconds": None}
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_does_not_wait_for_a_wedged_job():
+    async def scenario():
+        sched = InferenceScheduler()
+        gate, started = threading.Event(), threading.Event()
+
+        def wedged():
+            started.set()
+            gate.wait(10)
+
+        task = asyncio.create_task(sched.run(wedged))
+        await _wait_for(started.is_set)
+        began = time.monotonic()
+        sched.shutdown()
+        assert time.monotonic() - began < 1
+        gate.set()
+        await task
+
+    asyncio.run(scenario())
+
+
+class FatalEngine(BlockingEngine):
+    healthy = False
+    fatal_error = "RuntimeError: CUDA error: unknown error"
+
+
+def test_fatal_cuda_engine_makes_health_503_and_rejects_work():
+    async def scenario():
+        async with _install(FatalEngine()) as client:
+            health = await client.get("/health")
+            assert health.status_code == 503
+            assert health.json()["fatal"] == FatalEngine.fatal_error
+            assert (await client.get("/info")).json()["fatalError"] == FatalEngine.fatal_error
+            post = await client.post("/v1/transcribe", content=b"\x01\x00", headers=OCTET)
+            assert post.status_code == 503
+
+    asyncio.run(scenario())
+
+
+def test_oom_is_not_fatal_but_cuda_context_errors_are():
+    oom = RuntimeError("CUDA out of memory. Tried to allocate 2 GiB")
+    assert is_out_of_memory(oom) and not is_fatal_cuda_error(oom)
+    assert is_fatal_cuda_error(RuntimeError("CUDA error: unknown error"))
+    assert is_fatal_cuda_error(RuntimeError("CUDA error: an illegal memory access was encountered"))
+    assert not is_fatal_cuda_error(ValueError("bad audio shape"))
+    assert not is_fatal_cuda_error(RuntimeError("CUDA error: CUBLAS_STATUS_ALLOC_FAILED"))
+    assert not is_fatal_cuda_error(RuntimeError("CUDA error: cudaErrorMemoryAllocation"))
+
+
+@pytest.fixture
+def fake_whisper_runtime(monkeypatch):
+    timers = []
+    cuda = SimpleNamespace(is_available=lambda: True, empty_cache=lambda: None)
+    torch = SimpleNamespace(cuda=cuda, float16="fp16", float32="fp32")
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(pipeline=lambda *a, **kw: object()))
+    path = Path(__file__).resolve().parents[1] / "whisper_engine.py"
+    spec = importlib.util.spec_from_file_location("test_whisper_runtime", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module.config, "EXIT_ON_LOAD_FAILURE", True)
+    monkeypatch.setattr(module.threading, "Timer",
+                        lambda *args: SimpleNamespace(start=lambda: timers.append(args)))
+    return module, module.WhisperEngine("same-model"), timers
+
+
+def test_real_engine_fatal_inference_schedules_one_exit(fake_whisper_runtime):
+    module, engine, timers = fake_whisper_runtime
+    error = RuntimeError("CUDA error: unknown error")
+    engine._record_inference_failure(error)
+    engine._record_inference_failure(error)
+    assert engine.healthy is False
+    assert len(timers) == 1
+    assert module.config.EXIT_ON_LOAD_FAILURE is True
+
+
+def test_real_engine_oom_does_not_schedule_exit(fake_whisper_runtime):
+    _, engine, timers = fake_whisper_runtime
+    engine._record_inference_failure(RuntimeError("CUDA error: CUBLAS_STATUS_ALLOC_FAILED"))
+    assert engine.healthy is True
+    assert timers == []
+
+
+def test_real_engine_exit_switch_is_respected(fake_whisper_runtime):
+    module, engine, timers = fake_whisper_runtime
+    module.config.EXIT_ON_LOAD_FAILURE = False
+    engine._record_inference_failure(RuntimeError("CUDA error: unknown error"))
+    assert engine.healthy is False
+    assert timers == []
+
+
+def test_real_pipeline_failure_updates_health_before_rejecting_queued_work(fake_whisper_runtime):
+    _, engine, timers = fake_whisper_runtime
+
+    def poisoned(*args, **kwargs):
+        raise RuntimeError("CUDA error: unknown error")
+
+    engine._pipe = poisoned
+    with pytest.raises(RuntimeError, match="CUDA error"):
+        engine._infer_locked([], False, {})
+    assert engine.fatal_error is not None
+    assert len(timers) == 1
+    with pytest.raises(app_module.HTTPException) as caught:
+        app_module.engine = engine
+        app_module._invoke(lambda pcm: pytest.fail("must not enter the model"), b"audio")
+    assert caught.value.status_code == 503
+
+
+def test_server_graceful_shutdown_has_a_finite_budget():
+    dockerfile = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
+    assert '"--timeout-graceful-shutdown", "5"' in dockerfile
+
+
+def test_real_uvicorn_shutdown_cancels_a_request_waiting_on_a_wedged_worker(monkeypatch):
+    import uvicorn
+
+    async def scenario():
+        eng = BlockingEngine()
+        monkeypatch.setattr(app_module, "_build_engine", lambda: eng)
+        config = uvicorn.Config(app_module.app, host="127.0.0.1", port=0,
+                                timeout_graceful_shutdown=0.1, log_level="critical")
+        server = uvicorn.Server(config)
+        serving = asyncio.create_task(server.serve())
+        await _wait_for(lambda: server.started)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+            request = asyncio.create_task(client.post("/v1/transcribe", content=b"\x01\x00"))
+            try:
+                await _wait_for(eng.started.is_set)
+                server.should_exit = True
+                await asyncio.wait_for(serving, 2)
+                assert app_module.scheduler._stopped is True
+            finally:
+                eng.release.set()
+                await asyncio.gather(request, return_exceptions=True)
+                server.should_exit = True
+                await asyncio.gather(serving, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
+def test_ordinary_failure_does_not_make_health_unhealthy():
+    class FailingEngine(BlockingEngine):
+        def transcribe(self, pcm, language, prompt):
+            raise RuntimeError("CUDA out of memory")
+
+    async def scenario():
+        async with _install(FailingEngine()) as client:
+            with pytest.raises(RuntimeError):
+                await client.post("/v1/transcribe", content=b"\x01\x00", headers=OCTET)
+            health = await client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["busy"] is False
+
+    asyncio.run(scenario())

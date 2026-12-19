@@ -23,7 +23,7 @@ from transformers import pipeline
 
 import config
 from audio import is_silent, pcm16_to_float32
-from engine import should_exit_on_load_failure
+from engine import is_fatal_cuda_error, is_out_of_memory, should_exit_on_load_failure
 
 log = logging.getLogger("whisper_engine")
 
@@ -48,7 +48,8 @@ class WhisperEngine:
         self._last_used = time.monotonic()
         self._load_error: str | None = None
         self._ever_loaded = False
-
+        self._fatal_error: str | None = None
+        self._exit_scheduled = False
         if self.device == "cpu":
             log.warning(
                 "whisper-stt is running on CPU — transcription will be SLOW. "
@@ -87,7 +88,11 @@ class WhisperEngine:
         and reloads on the next request. Reporting that as unhealthy would flap the
         container health every idle period.
         """
-        return self._load_error is None
+        return self._load_error is None and self._fatal_error is None
+
+    @property
+    def fatal_error(self) -> str | None:
+        return self._fatal_error
 
     def _load_locked(self):
         if self._pipe is None:
@@ -148,11 +153,32 @@ class WhisperEngine:
                 self._schedule_exit_if_unrecoverable()
                 raise
             self._last_used = time.monotonic()
+            return self._infer_locked(audio, word_ts, generate_kwargs)
+
+    def _infer_locked(self, audio, word_ts: bool, generate_kwargs: dict):
+        try:
             return self._pipe(
                 {"array": audio, "sampling_rate": config.SAMPLE_RATE},
                 return_timestamps="word" if word_ts else False,
                 generate_kwargs=generate_kwargs,
             )
+        except Exception as exc:
+            self._record_inference_failure(exc)
+            raise
+
+    def _record_inference_failure(self, exc: Exception) -> None:
+        description = f"{type(exc).__name__}: {exc}"
+        if is_fatal_cuda_error(exc):
+            self._fatal_error = description
+            log.critical("whisper-stt inference hit a FATAL CUDA error: %s", description)
+            self._schedule_exit_if_unrecoverable()
+            return
+        if is_out_of_memory(exc) and self.device == "cuda":
+            try:
+                torch.cuda.empty_cache()
+            except RuntimeError:
+                log.exception("whisper-stt could not release unused CUDA cache after inference failure")
+        log.error("whisper-stt inference failed (non-fatal): %s", description)
 
     def _schedule_exit_if_unrecoverable(self):
         """Take the process down so the container restart policy can rebuild the device context.
@@ -168,15 +194,20 @@ class WhisperEngine:
         The exit is deferred briefly so the in-flight request still receives its error
         response instead of a reset connection.
         """
-        if not should_exit_on_load_failure(self._ever_loaded, config.EXIT_ON_LOAD_FAILURE):
+        if self._exit_scheduled or not should_exit_on_load_failure(
+            self._ever_loaded, config.EXIT_ON_LOAD_FAILURE
+        ):
             return
+        self._exit_scheduled = True
 
         log.critical(
             "whisper-stt model reload failed after a previously successful load (%s) — "
             "device context is unrecoverable in-process; exiting so the container restarts",
-            self._load_error,
+            self._fatal_error or self._load_error,
         )
-        threading.Timer(1.0, lambda: os._exit(1)).start()
+        timer = threading.Timer(1.0, lambda: os._exit(1))
+        timer.daemon = True
+        timer.start()
 
     def transcribe(self, pcm: bytes, language: str, prompt: str | None) -> str | None:
         out = self._run(pcm, language, prompt, word_ts=False)

@@ -40,4 +40,4 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=900s --retries=3 \
         r=urllib.request.urlopen('http://localhost:8000/health'); \
         sys.exit(0 if r.status==200 else 1)" || exit 1
 
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]

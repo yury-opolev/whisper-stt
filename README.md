@@ -34,6 +34,20 @@ and refuses overwriting. Run checker regressions with
 
 ## HTTP API
 
+Inference runs on one daemon worker, with at most one running request and three
+waiting requests. Health and metadata requests remain responsive during inference.
+A full queue returns 429 with `Retry-After`; a request queued longer than 30 seconds
+returns 504 without starting inference. Disconnected/cancelled queued requests are
+skipped. Cancelling a running request does not free its slot until inference ends.
+The server bounds graceful shutdown to five seconds without joining a wedged worker.
+
+`/health` and `/info` expose `busy`, `queueDepth`, and `inferenceAgeSeconds`.
+A fatal CUDA context makes health fail and schedules one deferred process exit
+when `WHISPER_EXIT_ON_LOAD_FAILURE` is enabled, allowing the existing container
+restart policy to recover. Out-of-memory is reported as an inference failure, not
+sticky fatal health. Normal idle model eviction remains healthy. No model,
+precision, language-detection or decoding settings change.
+
 Audio is the raw request **body**: 16 kHz mono signed-16-bit little-endian PCM.
 `language` (ISO-639-1 or `auto`) and `prompt` are optional query params.
 

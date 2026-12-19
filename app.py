@@ -1,28 +1,32 @@
 """FastAPI surface for the Whisper STT sidecar.
 
 Routes (the contract Cortex's RemoteSpeechToText calls):
-  GET  /health                     -> { loaded: bool, healthy: bool, error?: str } | 503
-  GET  /info                       -> { version, modelId, device, modelLoaded, loadError }
+  GET  /health                     -> readiness, fatal state and inference progress | 503
+  GET  /info                       -> model metadata and inference progress
   POST /v1/transcribe              -> { text } | 204
   POST /v1/transcribe/detailed     -> { text, tokens[] } | 204
 
 Audio is the raw request body: 16 kHz mono signed-16-bit little-endian PCM.
 `language` and `prompt` are optional query params.
 """
+import asyncio
 import json
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Callable
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 
 import config
+from inference import ClientDisconnected, InferenceScheduler, Overloaded, QueueExpired, ShuttingDown
 from models import DetailedResponse, InfoResponse, Token, TranscribeResponse
 
 _VERSION = json.loads((Path(__file__).parent / "version.json").read_text()).get("version", "0.0.0")
 
 # Module-level engine handle, populated on startup.
 engine = None
+scheduler: InferenceScheduler | None = None
 
 
 def _build_engine():
@@ -38,12 +42,26 @@ def _build_engine():
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global engine
-    engine = _build_engine()
-    yield
+    global engine, scheduler
+    # Model load is blocking; keep it off the event loop.
+    engine = await asyncio.to_thread(_build_engine)
+    scheduler = InferenceScheduler()
+    try:
+        yield
+    finally:
+        # Uvicorn bounds connection shutdown; this daemon worker is not joined.
+        scheduler.shutdown()
 
 
 app = FastAPI(title="whisper-stt", lifespan=lifespan)
+
+
+def _inference_state() -> dict:
+    return scheduler.snapshot() if scheduler is not None else {
+        "busy": False,
+        "queueDepth": 0,
+        "inferenceAgeSeconds": None,
+    }
 
 
 @app.get("/health")
@@ -57,20 +75,23 @@ def health(response: Response):
 
     `loaded` now means the model is actually resident. `healthy` is the signal the
     healthcheck keys on, and is deliberately NOT the same thing: an idle-unloaded
-    model is healthy and reloads on demand, so only a *failed load attempt* is
+    model is healthy and reloads on demand. Failed loads and fatal CUDA errors are
     unhealthy. Unhealthy answers 503 so the Dockerfile HEALTHCHECK (which asserts
     status == 200) actually fails.
     """
     loaded = bool(getattr(engine, "model_loaded", engine is not None))
     error = getattr(engine, "load_error", None)
-    healthy = engine is not None and getattr(engine, "healthy", True)
+    fatal = getattr(engine, "fatal_error", None)
+    healthy = engine is not None and getattr(engine, "healthy", True) and fatal is None
 
     if not healthy:
         response.status_code = 503
 
-    body = {"loaded": loaded, "healthy": healthy}
+    body = {"loaded": loaded, "healthy": healthy, **_inference_state()}
     if error:
         body["error"] = error
+    if fatal:
+        body["fatal"] = fatal
     return body
 
 
@@ -82,7 +103,36 @@ def info():
         device=getattr(engine, "device", "unknown"),
         modelLoaded=getattr(engine, "model_loaded", True),
         loadError=getattr(engine, "load_error", None),
+        fatalError=getattr(engine, "fatal_error", None),
+        **_inference_state(),
     )
+
+
+async def _run_inference(request: Request, call: Callable[[bytes], object]):
+    """Read the body, then run `call` on the single inference worker.
+
+    Overload -> 429 (retryable, not a failure of the engine); a dead CUDA context
+    -> 503; a request that waited past the queue budget -> 504.
+    """
+    if getattr(engine, "fatal_error", None):
+        raise HTTPException(status_code=503, detail="engine has a fatal CUDA error")
+    pcm = await request.body()
+    try:
+        return await scheduler.run(lambda: _invoke(call, pcm), request.is_disconnected)
+    except Overloaded:
+        raise HTTPException(status_code=429, detail="transcriber busy", headers={"Retry-After": "5"})
+    except QueueExpired:
+        raise HTTPException(status_code=504, detail="queued too long")
+    except ShuttingDown:
+        raise HTTPException(status_code=503, detail="shutting down")
+    except ClientDisconnected:
+        raise HTTPException(status_code=499, detail="client disconnected")
+
+
+def _invoke(call, pcm):
+    if getattr(engine, "fatal_error", None):
+        raise HTTPException(status_code=503, detail="engine has a fatal CUDA error")
+    return call(pcm)
 
 
 @app.post("/v1/transcribe")
@@ -91,8 +141,9 @@ async def transcribe(
     language: str = config.DEFAULT_LANGUAGE,
     prompt: str | None = None,
 ):
-    pcm = await request.body()
-    text = engine.transcribe(pcm, language, prompt or config.DEFAULT_PROMPT)
+    text = await _run_inference(
+        request, lambda pcm: engine.transcribe(pcm, language, prompt or config.DEFAULT_PROMPT)
+    )
     if text is None:
         return Response(status_code=204)
     return TranscribeResponse(text=text)
@@ -104,8 +155,9 @@ async def transcribe_detailed(
     language: str = config.DEFAULT_LANGUAGE,
     prompt: str | None = None,
 ):
-    pcm = await request.body()
-    text, tokens = engine.transcribe_detailed(pcm, language, prompt or config.DEFAULT_PROMPT)
+    text, tokens = await _run_inference(
+        request, lambda pcm: engine.transcribe_detailed(pcm, language, prompt or config.DEFAULT_PROMPT)
+    )
     if text is None:
         return Response(status_code=204)
     return DetailedResponse(
