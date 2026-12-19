@@ -1,9 +1,11 @@
-# CUDA runtime deps. torch/torchaudio install from the cu124 wheel index (see
-# Dockerfile); the rest resolve from PyPI.
-fastapi
-uvicorn[standard]
-pydantic
-numpy
+# CUDA runtime deps, frozen to the versions validated for this image so rebuilds cannot
+# drift. torch/torchaudio install from the cu124 wheel index (see Dockerfile); the rest
+# resolve from PyPI. accelerate is the newest release supporting the image's Python 3.10.
+fastapi==0.141.1
+uvicorn[standard]==0.52.4
+pydantic==2.13.4
+numpy==2.2.6
 torch==2.6.0
-transformers
-accelerate
+transformers==5.15.1
+huggingface-hub==1.28.0
+accelerate==1.15.0

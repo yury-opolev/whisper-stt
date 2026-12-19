@@ -27,3 +27,7 @@ class InfoResponse(BaseModel):
     queueDepth: int = 0
     inferenceAgeSeconds: float | None = None
     fatalError: str | None = None
+    backend: str = "transformers"
+    modelRevision: str | None = None
+    computeType: str | None = None
+    decoding: dict | None = None

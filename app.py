@@ -18,6 +18,7 @@ from typing import Callable
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
+import backend
 import config
 from inference import ClientDisconnected, InferenceScheduler, Overloaded, QueueExpired, ShuttingDown
 from models import DetailedResponse, InfoResponse, Token, TranscribeResponse
@@ -30,14 +31,22 @@ scheduler: InferenceScheduler | None = None
 
 
 def _build_engine():
-    """Pick the engine. WHISPER_ENGINE=echo selects the GPU-free stand-in (tests/CI)."""
-    if os.environ.get("WHISPER_ENGINE") == "echo":
+    """Pick exactly one engine. WHISPER_ENGINE=echo is the GPU-free stand-in (tests/CI);
+    otherwise Transformers by default, or CTranslate2 only when WHISPER_BACKEND opts in."""
+    kind = backend.resolve_engine_kind()
+    if kind == "echo":
         from engine import EchoEngine
 
         return EchoEngine()
+    if kind == "ctranslate2":
+        from ct2_engine import build_ct2_engine
+
+        return build_ct2_engine()
     from whisper_engine import WhisperEngine
 
-    return WhisperEngine(config.MODEL_ID, idle_unload_seconds=config.IDLE_UNLOAD_SECONDS)
+    return WhisperEngine(
+        config.MODEL_ID, idle_unload_seconds=config.IDLE_UNLOAD_SECONDS, revision=config.MODEL_REVISION
+    )
 
 
 @asynccontextmanager
@@ -104,6 +113,10 @@ def info():
         modelLoaded=getattr(engine, "model_loaded", True),
         loadError=getattr(engine, "load_error", None),
         fatalError=getattr(engine, "fatal_error", None),
+        backend=getattr(engine, "backend", "transformers"),
+        modelRevision=getattr(engine, "model_revision", None),
+        computeType=getattr(engine, "compute_type", None),
+        decoding=getattr(engine, "decoding_settings", None),
         **_inference_state(),
     )
 

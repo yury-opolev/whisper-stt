@@ -38,9 +38,12 @@ def _pick_device() -> str:
 
 
 class WhisperEngine:
-    def __init__(self, model_id: str, idle_unload_seconds: int = 0):
+    backend = "transformers"
+
+    def __init__(self, model_id: str, idle_unload_seconds: int = 0, revision: str | None = None):
         self.device = _pick_device()
         self._model_id = model_id
+        self.model_revision = revision
         self._idle_unload_seconds = idle_unload_seconds
         self._dtype = torch.float16 if self.device in ("cuda", "mps") else torch.float32
         self._pipe = None
@@ -100,6 +103,7 @@ class WhisperEngine:
                 self._pipe = pipeline(
                     "automatic-speech-recognition",
                     model=self._model_id,
+                    revision=self.model_revision,
                     torch_dtype=self._dtype,
                     device=self.device,
                 )

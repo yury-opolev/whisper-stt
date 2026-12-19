@@ -47,6 +47,7 @@ class EchoEngine:
     """GPU-free stand-in for tests/CI. Returns a fixed marker for any non-empty input."""
 
     device = "cpu"
+    backend = "echo"
 
     # No weights to load, so it is always resident and never fails.
     model_loaded = True
@@ -68,6 +69,7 @@ class EchoEngine:
 _OOM_MARKERS = ("out of memory", "outofmemoryerror", "alloc_failed", "cudaerrormemoryallocation")
 _FATAL_CUDA_MARKERS = (
     "cuda error",
+    "cuda failed with error",  # CTranslate2 wording, e.g. "CUDA failed with error unknown error"
     "cuda driver error",
     "cublas_status",
     "cudnn_status",

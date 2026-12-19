@@ -1,0 +1,7 @@
+# OPT-IN CTranslate2 backend (docker build --build-arg WHISPER_BACKEND=ctranslate2).
+# Never installed in the default image. UNVERIFIED until a GPU smoke test passes.
+# ctranslate2 is pinned to 4.6.0, built for CUDA 12.4 / cuDNN 9, to match the image's
+# nvidia/cuda:12.4.1-cudnn base (4.9.x targets CUDA 12.8). faster-whisper 1.2.1 allows
+# ctranslate2>=4,<5, and the set resolves together with requirements.txt on Python 3.10.
+faster-whisper==1.2.1
+ctranslate2==4.6.0
