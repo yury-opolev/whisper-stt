@@ -17,6 +17,10 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+      - name: Gate source quality before building models
+        run: |
+          python3 -m unittest discover -s tests -p test_source_quality.py
+          python3 scripts/source_quality.py check
 
       # The image bakes the Whisper weights at build time, so it is large.
       # Reclaim preinstalled toolchains the runner doesn't need or the build can

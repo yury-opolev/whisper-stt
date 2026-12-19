@@ -9,6 +9,29 @@ A small FastAPI service wrapping HF Transformers `whisper-large-v3-turbo`.
 Cortex talks to it purely over HTTP, so where it runs is just one config value
 (`RemoteSpeechToText` `BaseAddress`).
 
+## Source quality
+
+CI and image publishing enforce inclusive limits: complexity **15**, function
+code lines **80**, class code lines **500**, declared parameters **6**. Under
+`tests/`, only size and parameter limits double to **160/1000/12**.
+
+Run `python scripts/source_quality.py check` locally; use `report --report report.json`
+to inventory every Python source. Parsing/tokenization excludes comments, blank
+lines and docstrings. Multiline literal lines count. Complexity is one plus
+conditionals, loops, exception handlers, assertions, Boolean alternatives,
+comprehension generators/filters and nondefault match cases/guards. Nested
+functions/lambdas are measured separately. Implicit method `self`/`cls` is not a
+declared input; static-method parameters and variadics count.
+
+The standard-library checker is vendored identically in both speech repositories
+so each independent CI can run offline without cross-repository credentials.
+It never imports speech engines, loads models or needs a GPU.
+`quality/baseline.json` allows only existing violations at their recorded values.
+PR CI rejects additional/increased allowances. Reduce allowances after refactoring
+with `python scripts/source_quality.py ratchet`; `create-baseline` is bootstrap-only
+and refuses overwriting. Run checker regressions with
+`python -m unittest discover -s tests -p test_source_quality.py`.
+
 ## HTTP API
 
 Audio is the raw request **body**: 16 kHz mono signed-16-bit little-endian PCM.
