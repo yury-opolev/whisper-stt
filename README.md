@@ -53,7 +53,7 @@ docker build --build-arg WHISPER_BACKEND=ctranslate2 -t whisper-stt:ct2 .
 The build installs `requirements-ct2.txt` (faster-whisper 1.2.1, ctranslate2 **4.6.0**, the
 CUDA 12.4 build matching this image's base; 4.9.x targets CUDA 12.8), converts
 `MODEL_ID@MODEL_REVISION` to FP16 CTranslate2 weights, writes `cortex-ct2.json` revision
-metadata and drops the source cache, so the image holds one model and runs offline. At
+metadata and drops the source cache. The converter is given the local snapshot of the pinned commit (resolved via `snapshot_download`, or the offline cache) and runs with `HF_HUB_OFFLINE=1`, so config/tokenizer/weights cannot resolve to `main`. The source cache is then discarded, so the image holds one model and runs offline. At
 startup the engine validates that metadata (model, revision, FP16) and CUDA; any mismatch,
 unknown `WHISPER_BACKEND`, or missing CUDA fails startup — there is no fallback to another
 backend, CPU or precision. INT8 and smaller models are not supported.
