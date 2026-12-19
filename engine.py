@@ -28,6 +28,12 @@ class TranscriptionEngine(Protocol):
         """False only when the last load attempt failed."""
         ...
 
+    @property
+    def fatal_error(self) -> str | None:
+        """Message from a fatal (CUDA context) inference failure, or None. Ordinary
+        failures such as out-of-memory never set this."""
+        ...
+
     def transcribe(self, pcm: bytes, language: str, prompt: str | None) -> str | None:
         ...
 
@@ -41,20 +47,54 @@ class EchoEngine:
     """GPU-free stand-in for tests/CI. Returns a fixed marker for any non-empty input."""
 
     device = "cpu"
+    backend = "echo"
 
     # No weights to load, so it is always resident and never fails.
     model_loaded = True
     load_error = None
     healthy = True
+    fatal_error = None
 
     def transcribe(self, pcm: bytes, language: str, prompt: str | None) -> str | None:
         return "[echo]" if pcm else None
+
     def transcribe_detailed(
         self, pcm: bytes, language: str, prompt: str | None
     ) -> tuple[str | None, list[tuple[str, int, int]]]:
         if not pcm:
             return None, []
         return "[echo]", [("[echo]", 0, 0)]
+
+
+_OOM_MARKERS = ("out of memory", "outofmemoryerror", "alloc_failed", "cudaerrormemoryallocation")
+_FATAL_CUDA_MARKERS = (
+    "cuda error",
+    "cuda failed with error",  # CTranslate2 wording, e.g. "CUDA failed with error unknown error"
+    "cuda driver error",
+    "cublas_status",
+    "cudnn_status",
+    "device-side assert",
+    "illegal memory access",
+    "unspecified launch failure",
+)
+
+
+def is_out_of_memory(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in _OOM_MARKERS)
+
+
+def is_fatal_cuda_error(exc: BaseException) -> bool:
+    """True when `exc` means the CUDA context is dead and only a process restart helps.
+
+    Out-of-memory is checked first and is never fatal: torch reports it as
+    "CUDA out of memory", which would otherwise match the generic "CUDA error"
+    markers, and it clears once the other work finishes.
+    """
+    if is_out_of_memory(exc):
+        return False
+    text = f"{type(exc).__name__}: {exc}".lower()
+    return any(marker in text for marker in _FATAL_CUDA_MARKERS)
 
 
 def should_exit_on_load_failure(ever_loaded: bool, exit_enabled: bool) -> bool:

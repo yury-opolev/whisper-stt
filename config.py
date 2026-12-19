@@ -26,3 +26,24 @@ IDLE_UNLOAD_SECONDS = int(os.environ.get("WHISPER_IDLE_UNLOAD_SECONDS", str(8 * 
 # downtime. Only ever triggers after a successful load, so a genuinely broken boot
 # cannot crash-loop on this path. Set to 0 to disable.
 EXIT_ON_LOAD_FAILURE = os.environ.get("WHISPER_EXIT_ON_LOAD_FAILURE", "1") not in ("0", "false", "False")
+
+# Verified public revision of MODEL_ID. Baked weights (and the optional CTranslate2
+# conversion) are built from exactly this commit so rebuilds cannot drift.
+MODEL_REVISION = os.environ.get("WHISPER_MODEL_REVISION", "41f01f3fe87f28c78e2fbf8b568835947dd65ed9")
+
+# Optional CTranslate2 backend (WHISPER_BACKEND=ctranslate2): directory of weights
+# converted from MODEL_ID@MODEL_REVISION at image build time. Read offline at runtime.
+CT2_MODEL_DIR = os.environ.get("WHISPER_CT2_MODEL_DIR", "/opt/models/ct2-whisper-large-v3-turbo")
+
+# A single inference running longer than this is a wedged worker (hung CUDA kernel): health
+# turns 503 and, like a fatal CUDA error, the process exits once for a container restart
+# unless WHISPER_EXIT_ON_LOAD_FAILURE=0. 0 disables detection.
+INFERENCE_STALL_SECONDS = float(os.environ.get("WHISPER_INFERENCE_STALL_SECONDS", "120"))
+
+# Largest accepted request body: 8 MiB is over four minutes of 16 kHz mono s16le, far beyond a
+# voice utterance. Larger bodies are rejected with 413 without being buffered.
+MAX_PCM_BYTES = int(os.environ.get("WHISPER_MAX_PCM_BYTES", str(8 * 1024 * 1024)))
+
+# Requests allowed in flight (uploading, queued or running) before more are rejected with 429
+# without reading their bodies. Bounds buffered audio to MAX_INTAKE * MAX_PCM_BYTES.
+MAX_INTAKE = int(os.environ.get("WHISPER_MAX_INTAKE", "8"))
