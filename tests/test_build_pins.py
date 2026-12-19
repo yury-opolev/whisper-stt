@@ -65,3 +65,8 @@ def test_ct2_is_pinned_to_the_cuda_12_4_compatible_release_not_the_newest():
 def test_ct2_candidate_image_is_documented_as_unverified_until_a_gpu_smoke_test():
     readme = (ROOT / "README.md").read_text(encoding="utf-8").lower()
     assert "unverified" in readme and "smoke" in readme
+
+
+def test_image_packages_the_evaluation_harness_for_the_documented_in_container_workflow():
+    text = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
+    assert "COPY evaluation/ ./evaluation/" in text

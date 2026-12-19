@@ -9,6 +9,10 @@ when the client cancels: a cancelled running job still occupies the GPU. Queued 
 that were cancelled, whose client disconnected, or that waited past the queue budget
 are skipped without touching the model. The worker is a daemon thread and shutdown
 never joins it, so a wedged inference cannot block process shutdown.
+
+A running job older than `stall_seconds` is a wedged inference: a daemon watchdog flags it
+once (`stalled`) and calls `on_stall` once. The age comes from the worker, so a client
+cancelling its wait never resets it.
 """
 import asyncio
 import queue
@@ -32,6 +36,10 @@ class ShuttingDown(Exception):
     """The scheduler was stopped before the job ran."""
 
 
+class Stalled(Exception):
+    """The running inference exceeded the stall budget."""
+
+
 class ClientDisconnected(Exception):
     """The client closed the connection while awaiting inference."""
 
@@ -49,6 +57,8 @@ class InferenceScheduler:
         max_waiting: int = 3,
         queue_budget_seconds: float = 30.0,
         clock: Callable[[], float] = time.monotonic,
+        stall_seconds: float = 0.0,
+        on_stall: Callable[[str], None] | None = None,
     ):
         self._capacity = 1 + max_waiting
         self._budget = queue_budget_seconds
@@ -57,9 +67,21 @@ class InferenceScheduler:
         self._admitted = 0
         self._running_since: float | None = None
         self._stopped = False
+        self._stall_seconds = stall_seconds
+        self._on_stall = on_stall
+        self._stalled: str | None = None
+        self._stop_event = threading.Event()
+        self._watchdog: threading.Thread | None = None
         self._queue: queue.Queue[_Job | None] = queue.Queue()
         self._worker = threading.Thread(target=self._loop, name="inference-worker", daemon=True)
         self._worker.start()
+        if stall_seconds > 0:
+            self._watchdog = threading.Thread(target=self._watch, name="inference-watchdog", daemon=True)
+            self._watchdog.start()
+
+    @property
+    def stalled(self) -> str | None:
+        return self._stalled
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -83,6 +105,10 @@ class InferenceScheduler:
                 done, _ = await asyncio.wait({waiter}, timeout=DISCONNECT_POLL_SECONDS)
                 if done:
                     return waiter.result()
+                if self._stalled:
+                    job.future.cancel()
+                    waiter.cancel()
+                    raise Stalled(self._stalled)
                 if self._clock() - job.enqueued > self._budget and job.future.cancel():
                     waiter.cancel()
                     raise QueueExpired()
@@ -95,6 +121,7 @@ class InferenceScheduler:
             raise
 
     def shutdown(self) -> None:
+        self._stop_event.set()
         with self._lock:
             self._stopped = True
             while True:
@@ -107,6 +134,20 @@ class InferenceScheduler:
                     if job.future.set_running_or_notify_cancel():
                         job.future.set_exception(ShuttingDown())
             self._queue.put(None)
+
+    def _watch(self) -> None:
+        poll = min(1.0, max(self._stall_seconds / 4, 0.01))
+        while not self._stop_event.wait(poll):
+            with self._lock:
+                since = self._running_since
+                age = self._clock() - since if since is not None else 0.0
+                if since is None or age < self._stall_seconds:
+                    continue
+                self._stalled = f"inference stalled: running for {age:.0f}s (limit {self._stall_seconds:g}s)"
+                message = self._stalled
+            if self._on_stall is not None:
+                self._on_stall(message)
+            return
 
     def _admit(self, fn: Callable[[], Any]) -> _Job:
         with self._lock:
@@ -129,20 +170,23 @@ class InferenceScheduler:
             job = self._queue.get()
             if job is None:
                 return
-            try:
-                self._execute(job)
-            finally:
-                self._release()
+            self._execute(job)
 
     def _execute(self, job: _Job) -> None:
         if not job.future.set_running_or_notify_cancel():
+            self._release()
             return
         if self._clock() - job.enqueued > self._budget:
+            self._release()
             job.future.set_exception(QueueExpired())
             return
         with self._lock:
             self._running_since = self._clock()
         try:
-            job.future.set_result(job.fn())
+            result = job.fn()
         except BaseException as exc:  # delivered to the awaiting request, not swallowed
+            self._release()
             job.future.set_exception(exc)
+            return
+        self._release()
+        job.future.set_result(result)

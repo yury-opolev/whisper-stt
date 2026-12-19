@@ -343,3 +343,100 @@ def test_ordinary_failure_does_not_make_health_unhealthy():
             assert health.json()["busy"] is False
 
     asyncio.run(scenario())
+
+
+def test_wedged_running_inference_turns_health_503_and_exits_once(monkeypatch):
+    exits = []
+    monkeypatch.setattr(app_module, "_exit_soon", lambda: exits.append(1))
+
+    async def scenario():
+        eng = BlockingEngine()
+        app_module.engine = eng
+        app_module.scheduler = app_module._build_scheduler(stall_seconds=0.2)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://t") as client:
+            running = asyncio.create_task(client.post("/v1/transcribe", content=b"\x01\x00", headers=OCTET))
+            await _wait_for(eng.started.is_set)
+            running.cancel()
+            await asyncio.gather(running, return_exceptions=True)
+            assert (await client.get("/health")).status_code == 200
+            await _wait_for(lambda: exits, timeout=3)
+            health = await client.get("/health")
+            assert health.status_code == 503
+            assert "stalled" in health.json()["fatal"]
+            await asyncio.sleep(0.5)
+            assert exits == [1]
+            queued = await client.post("/v1/transcribe", content=b"\x01\x00", headers=OCTET)
+            assert queued.status_code == 503
+            eng.release.set()
+            app_module.scheduler.shutdown()
+            await _wait_for(lambda: not app_module.scheduler._watchdog.is_alive())
+
+    asyncio.run(scenario())
+
+
+def test_stall_exit_respects_exit_switch_and_slow_but_finishing_work_is_not_a_stall(monkeypatch):
+    exits = []
+    monkeypatch.setattr(app_module, "_exit_soon", lambda: exits.append(1))
+
+    async def scenario():
+        sched = app_module._build_scheduler(stall_seconds=0.3)
+        assert await sched.run(lambda: time.sleep(0.1) or "ok") == "ok"
+        await asyncio.sleep(0.5)
+        assert sched.stalled is None and exits == []
+        sched.shutdown()
+
+    asyncio.run(scenario())
+    monkeypatch.setattr(app_module.config, "EXIT_ON_LOAD_FAILURE", False)
+
+    async def disabled():
+        sched = app_module._build_scheduler(stall_seconds=0.1)
+        gate = threading.Event()
+        task = asyncio.create_task(sched.run(lambda: gate.wait(5)))
+        await _wait_for(lambda: sched.stalled)
+        assert exits == []
+        gate.set()
+        await task
+        sched.shutdown()
+
+    asyncio.run(disabled())
+
+
+def test_real_server_wedged_inference_goes_503_exits_once_even_after_the_waiter_disconnects(monkeypatch):
+    import uvicorn
+
+    exits = []
+    monkeypatch.setattr(app_module.config, "INFERENCE_STALL_SECONDS", 0.3, raising=False)
+    monkeypatch.setattr(app_module.config, "EXIT_ON_LOAD_FAILURE", True)
+    monkeypatch.setattr(app_module, "_exit_soon", lambda: exits.append(1), raising=False)
+
+    async def scenario():
+        eng = BlockingEngine()
+        monkeypatch.setattr(app_module, "_build_engine", lambda: eng)
+        server = uvicorn.Server(uvicorn.Config(app_module.app, host="127.0.0.1", port=0,
+                                               timeout_graceful_shutdown=0.1, log_level="critical"))
+        serving = asyncio.create_task(server.serve())
+        await _wait_for(lambda: server.started)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        try:
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}") as client:
+                wedged = asyncio.create_task(client.post("/v1/transcribe", content=b"\x01\x00"))
+                await _wait_for(eng.started.is_set)
+                wedged.cancel()  # the waiter leaves; the model call is still running
+                await asyncio.gather(wedged, return_exceptions=True)
+                assert (await client.get("/health")).status_code == 200
+                end = time.monotonic() + 5
+                while (await client.get("/health")).status_code == 200:
+                    assert time.monotonic() < end, "wedged inference never turned health 503"
+                    await asyncio.sleep(0.05)
+                health = await client.get("/health")
+                assert "stalled" in health.json()["fatal"]
+                await asyncio.sleep(0.6)
+                assert exits == [1]
+                assert (await client.post("/v1/transcribe", content=b"\x01\x00")).status_code == 503
+        finally:
+            eng.release.set()
+            server.should_exit = True
+            await asyncio.gather(serving, return_exceptions=True)
+        assert not app_module.scheduler._watchdog.is_alive()
+
+    asyncio.run(scenario())

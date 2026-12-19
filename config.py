@@ -34,3 +34,8 @@ MODEL_REVISION = os.environ.get("WHISPER_MODEL_REVISION", "41f01f3fe87f28c78e2fb
 # Optional CTranslate2 backend (WHISPER_BACKEND=ctranslate2): directory of weights
 # converted from MODEL_ID@MODEL_REVISION at image build time. Read offline at runtime.
 CT2_MODEL_DIR = os.environ.get("WHISPER_CT2_MODEL_DIR", "/opt/models/ct2-whisper-large-v3-turbo")
+
+# A single inference running longer than this is a wedged worker (hung CUDA kernel): health
+# turns 503 and, like a fatal CUDA error, the process exits once for a container restart
+# unless WHISPER_EXIT_ON_LOAD_FAILURE=0. 0 disables detection.
+INFERENCE_STALL_SECONDS = float(os.environ.get("WHISPER_INFERENCE_STALL_SECONDS", "120"))

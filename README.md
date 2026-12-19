@@ -106,6 +106,15 @@ GPU memory is the **per-process** peak for the benchmark PID from
 recorded in the run file. Whole-GPU `memory.used` is not a per-model peak and is never
 accepted. Where per-process memory is N/A (for example WSL, or a container that cannot see
 the PID) the measurement is incomplete and the gate **fails**; there is no fallback metric.
+**Language.** `run` sends `--language` (default `auto`, the sidecar default `WHISPER_LANGUAGE`)
+and records it as `language` in the run file; the gate rejects baseline/candidate pairs with
+different languages (`language_mismatch`). Production sends whatever the Cortex speech
+configuration sets, so a deployment with a fixed language (e.g. `ru`) must run the evaluation
+with that same `--language`; `auto` evidence does not vouch for a configured-language
+deployment. **Docker Desktop/WSL blocker:** per-process GPU memory is typically N/A there, so
+the memory gate fails and no promotion evidence is produced. Run the evaluation inside the
+image on a host where `nvidia-smi` lists the benchmark PID (the `evaluation/` package and
+`corpus` are copied/mounted into the container for this), or collect evidence on native Linux.
 The report records the effective policy (`policy`). Exit code 1 means the gate failed and the
 report then sets `promotionEvidence: false`. The backend stays off by default until a real
 corpus passes.
@@ -119,6 +128,9 @@ skipped. Cancelling a running request does not free its slot until inference end
 The server bounds graceful shutdown to five seconds without joining a wedged worker.
 
 `/health` and `/info` expose `busy`, `queueDepth`, and `inferenceAgeSeconds`.
+A single inference running longer than `WHISPER_INFERENCE_STALL_SECONDS` (default 120, 0
+disables) is a wedged worker: health turns 503 (`fatal`: "inference stalled"), new and
+queued work gets 503, and the same gated deferred exit as a fatal CUDA error runs once.
 A fatal CUDA context makes health fail and schedules one deferred process exit
 when `WHISPER_EXIT_ON_LOAD_FAILURE` is enabled, allowing the existing container
 restart policy to recover. Out-of-memory is reported as an inference failure, not

@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import sys
+import time
 
 from evaluation import gate, manifest, memory, runner
 
@@ -44,7 +45,8 @@ def _run(args, build_engine, memory_factory) -> int:
     if not paths or any(p not in runner.PATHS for p in paths):
         raise ValueError(f"--paths must be a comma list of {runner.PATHS}")
     result = runner.run_backend(
-        build_engine(), corpus, memory=memory_factory(os.getpid()), paths=paths
+        build_engine(), corpus, memory=memory_factory(os.getpid()), paths=paths,
+        language=args.language, clock=args.clock,
     )
     with open(args.out, "w", encoding="utf-8") as handle:
         json.dump(result, handle, indent=2, allow_nan=False)
@@ -76,11 +78,14 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument(f"--{flag}", required=True)
         command.add_argument("--min-per-language", type=int, default=manifest.MIN_PER_LANGUAGE)
     sub.choices["run"].add_argument("--paths", default=",".join(runner.PATHS))
+    sub.choices["run"].add_argument("--language", default="auto")
     return parser
 
 
-def main(argv=None, build_engine=_default_build_engine, memory_factory=memory.process_sampler) -> int:
+def main(argv=None, build_engine=_default_build_engine, memory_factory=memory.process_sampler,
+         clock=time.perf_counter) -> int:
     args = _parser().parse_args(argv)
+    args.clock = clock  # injectable so tests measure deterministic latencies
     try:
         return args.handler(args, build_engine, memory_factory)
     except (manifest.ManifestError, ValueError, OSError) as exc:

@@ -116,6 +116,8 @@ def _identity_problems(baseline: dict, candidate: dict) -> list[str]:
         problems.append("decoding_mismatch")
     if baseline["corpusFingerprint"] != candidate["corpusFingerprint"]:
         problems.append("corpus_mismatch")
+    if baseline.get("language") != candidate.get("language"):
+        problems.append("language_mismatch")
     return problems
 
 

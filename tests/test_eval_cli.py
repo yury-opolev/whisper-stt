@@ -63,11 +63,23 @@ def _never_build():
     raise AssertionError("engine must not be built for an unusable corpus")
 
 
-def _run(tmp_path, name, backend, **kw):
+class _Clock:
+    """Deterministic clock: every timed decode takes exactly `step` seconds."""
+
+    def __init__(self, step):
+        self.step, self.now = step, 0.0
+
+    def __call__(self):
+        self.now += self.step / 2
+        return self.now
+
+
+def _run(tmp_path, name, backend, step=0.1, **kw):
     path = _corpus(tmp_path) if not (tmp_path / "m.json").exists() else str(tmp_path / "m.json")
     out = tmp_path / f"{name}.json"
     code = cli.main(["run", "--manifest", path, "--out", str(out)],
-                    build_engine=lambda: FakeEngine(path, backend, **kw), memory_factory=_sampler)
+                    build_engine=lambda: FakeEngine(path, backend, **kw), memory_factory=_sampler,
+                    clock=_Clock(step))
     assert code == 0
     return str(out)
 

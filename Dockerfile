@@ -38,6 +38,7 @@ COPY scripts/ ./scripts/
 RUN python scripts/prefetch_models.py
 
 COPY *.py ./
+COPY evaluation/ ./evaluation/
 COPY version.json ./
 
 EXPOSE 8000

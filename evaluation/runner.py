@@ -17,10 +17,10 @@ _BYTES_PER_MS = 32  # 16 kHz mono 16-bit
 _ALIGNMENT_TOLERANCE_MS = 500
 
 
-def _decode(engine, path: str, pcm: bytes) -> tuple:
+def _decode(engine, path: str, pcm: bytes, language: str) -> tuple:
     if path == "detailed":
-        return engine.transcribe_detailed(pcm, "auto", None)
-    return engine.transcribe(pcm, "auto", None), None
+        return engine.transcribe_detailed(pcm, language, None)
+    return engine.transcribe(pcm, language, None), None
 
 
 def _aligned(text, tokens, duration_ms: float) -> bool:
@@ -62,15 +62,15 @@ def _summarize(totals: dict) -> dict:
     return totals
 
 
-def _measure_path(engine, corpus, path: str, clock) -> dict:
+def _measure_path(engine, corpus, path: str, clock, language: str) -> dict:
     # First sample once, untimed: CUDA/kernel warm-up is not latency.
-    _decode(engine, path, corpus.samples[0].pcm())
+    _decode(engine, path, corpus.samples[0].pcm(), language)
     languages = {language: _empty_language(path) for language in LANGUAGES}
     non_speech = {"samples": 0, "hallucinations": 0}
     for sample in corpus.samples:
         pcm = sample.pcm()
         start = clock()
-        text, tokens = _decode(engine, path, pcm)
+        text, tokens = _decode(engine, path, pcm, language)
         seconds = clock() - start
         if sample.category == "non_speech":
             non_speech["samples"] += 1
@@ -83,15 +83,19 @@ def _measure_path(engine, corpus, path: str, clock) -> dict:
     }
 
 
-def run_backend(engine, corpus, *, memory, clock=time.perf_counter, paths=PATHS) -> dict:
-    """Language is "auto" and the prompt is None, exactly as production calls the engine.
+def run_backend(engine, corpus, *, memory, clock=time.perf_counter, paths=PATHS, language="auto") -> dict:
+    """The prompt is None and the language defaults to "auto" (the sidecar default, WHISPER_LANGUAGE).
+
+    A deployment that configures a fixed language must evaluate with that same `language`;
+    the language actually sent is recorded and the gate rejects mixed-language comparisons.
 
     `memory` is a started-on-entry peak sampler; the whole run executes inside it.
     """
     with memory:
-        measured = {path: _measure_path(engine, corpus, path, clock) for path in paths}
+        measured = {path: _measure_path(engine, corpus, path, clock, language) for path in paths}
     return {
         "format": FORMAT,
+        "language": language,
         "backend": getattr(engine, "backend", "unknown"),
         "device": getattr(engine, "device", "unknown"),
         "modelRevision": getattr(engine, "model_revision", None),

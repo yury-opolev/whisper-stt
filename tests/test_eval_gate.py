@@ -446,3 +446,15 @@ def test_impossible_or_nonfinite_values_make_the_run_malformed(tmp_path, where, 
     assert result == {"passed": False, "reasons": ["malformed_run"]}
     report = gate.build_report(base, cand, result, 20)
     assert report["promotionEvidence"] is False
+
+
+def test_run_records_the_language_actually_sent_and_the_gate_rejects_mixed_languages(tmp_path):
+    corpus = _corpus(tmp_path)
+    auto, _ = _run(corpus)
+    assert auto["language"] == "auto"
+    engine = ScriptedEngine(corpus, _exact(corpus))
+    forced = runner.run_backend(engine, corpus, memory=_sampler(), clock=Clock(0.1), language="ru")
+    assert forced["language"] == "ru" and {c[1] for c in engine.calls} == {"ru"}
+    candidate = _cand(corpus)
+    candidate["language"] = "ru"
+    assert "language_mismatch" in gate.evaluate_gate(auto, candidate, 20)["reasons"]

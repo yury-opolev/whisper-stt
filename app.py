@@ -20,8 +20,13 @@ from fastapi import FastAPI, HTTPException, Request, Response
 
 import backend
 import config
-from inference import ClientDisconnected, InferenceScheduler, Overloaded, QueueExpired, ShuttingDown
+import logging
+import threading
+
+from inference import ClientDisconnected, InferenceScheduler, Overloaded, QueueExpired, ShuttingDown, Stalled
 from models import DetailedResponse, InfoResponse, Token, TranscribeResponse
+
+log = logging.getLogger("whisper-stt")
 
 _VERSION = json.loads((Path(__file__).parent / "version.json").read_text()).get("version", "0.0.0")
 
@@ -49,12 +54,36 @@ def _build_engine():
     )
 
 
+def _exit_soon() -> None:
+    # Deferred so in-flight responses (health 503) can still be delivered.
+    timer = threading.Timer(1.0, lambda: os._exit(1))
+    timer.daemon = True
+    timer.start()
+
+
+def _on_stall(message: str) -> None:
+    log.critical("whisper-stt %s - exiting so the container restarts", message)
+    if config.EXIT_ON_LOAD_FAILURE:
+        _exit_soon()
+
+
+def _build_scheduler(stall_seconds: float | None = None) -> InferenceScheduler:
+    return InferenceScheduler(
+        stall_seconds=config.INFERENCE_STALL_SECONDS if stall_seconds is None else stall_seconds,
+        on_stall=_on_stall,
+    )
+
+
+def _fatal() -> str | None:
+    return getattr(engine, "fatal_error", None) or (scheduler.stalled if scheduler is not None else None)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global engine, scheduler
     # Model load is blocking; keep it off the event loop.
     engine = await asyncio.to_thread(_build_engine)
-    scheduler = InferenceScheduler()
+    scheduler = _build_scheduler()
     try:
         yield
     finally:
@@ -90,7 +119,7 @@ def health(response: Response):
     """
     loaded = bool(getattr(engine, "model_loaded", engine is not None))
     error = getattr(engine, "load_error", None)
-    fatal = getattr(engine, "fatal_error", None)
+    fatal = _fatal()
     healthy = engine is not None and getattr(engine, "healthy", True) and fatal is None
 
     if not healthy:
@@ -112,7 +141,7 @@ def info():
         device=getattr(engine, "device", "unknown"),
         modelLoaded=getattr(engine, "model_loaded", True),
         loadError=getattr(engine, "load_error", None),
-        fatalError=getattr(engine, "fatal_error", None),
+        fatalError=_fatal(),
         backend=getattr(engine, "backend", "transformers"),
         modelRevision=getattr(engine, "model_revision", None),
         computeType=getattr(engine, "compute_type", None),
@@ -127,14 +156,18 @@ async def _run_inference(request: Request, call: Callable[[bytes], object]):
     Overload -> 429 (retryable, not a failure of the engine); a dead CUDA context
     -> 503; a request that waited past the queue budget -> 504.
     """
-    if getattr(engine, "fatal_error", None):
+    if _fatal():
         raise HTTPException(status_code=503, detail="engine has a fatal CUDA error")
     pcm = await request.body()
     try:
         return await scheduler.run(lambda: _invoke(call, pcm), request.is_disconnected)
     except Overloaded:
         raise HTTPException(status_code=429, detail="transcriber busy", headers={"Retry-After": "5"})
+    except Stalled:
+        raise HTTPException(status_code=503, detail="inference stalled")
     except QueueExpired:
+        if scheduler.stalled:
+            raise HTTPException(status_code=503, detail="inference stalled")
         raise HTTPException(status_code=504, detail="queued too long")
     except ShuttingDown:
         raise HTTPException(status_code=503, detail="shutting down")
