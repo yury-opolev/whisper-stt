@@ -13,7 +13,7 @@ import httpx  # noqa: E402
 import pytest  # noqa: E402
 
 import app as app_module  # noqa: E402
-from engine import is_fatal_cuda_error, is_out_of_memory  # noqa: E402
+from engine import EchoEngine, is_fatal_cuda_error, is_out_of_memory  # noqa: E402
 from inference import ClientDisconnected, InferenceScheduler, Overloaded, QueueExpired  # noqa: E402
 
 OCTET = {"content-type": "application/octet-stream"}
@@ -438,5 +438,117 @@ def test_real_server_wedged_inference_goes_503_exits_once_even_after_the_waiter_
             server.should_exit = True
             await asyncio.gather(serving, return_exceptions=True)
         assert not app_module.scheduler._watchdog.is_alive()
+
+    asyncio.run(scenario())
+
+
+MIB = 1024 * 1024
+
+
+async def _asgi_post(path, chunks=(), content_length=None, block=False, query=b""):
+    """Drives the app with a raw ASGI receive so tests can see exactly how much it reads."""
+    sent, state = [], {"calls": 0}
+    pending = list(chunks)
+
+    async def receive():
+        state["calls"] += 1
+        if block:
+            await asyncio.Event().wait()
+        if pending:
+            body = pending.pop(0)
+            return {"type": "http.request", "body": body, "more_body": bool(pending)}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    headers = [(b"content-type", b"application/octet-stream")]
+    if content_length is not None:
+        headers.append((b"content-length", str(content_length).encode()))
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+             "path": path, "raw_path": path.encode(), "query_string": query, "headers": headers,
+             "client": ("t", 1), "server": ("t", 80), "scheme": "http", "root_path": ""}
+    task = asyncio.create_task(app_module.app(scope, receive, send))
+    return task, sent, state
+
+
+def _status(sent):
+    return next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+
+
+def test_oversized_declared_body_is_413_before_any_audio_is_received():
+    async def scenario():
+        _install(BlockingEngine())
+        task, sent, state = await _asgi_post("/v1/transcribe", [b"x"], content_length=64 * MIB)
+        await asyncio.wait_for(task, 2)
+        assert _status(sent) == 413 and state["calls"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_chunked_body_is_cut_off_at_the_limit_without_buffering_the_rest():
+    async def scenario():
+        _install(BlockingEngine())
+        chunks = [b"\x01\x00" * (MIB // 2)] * 40  # 40 MiB, no Content-Length
+        task, sent, state = await _asgi_post("/v1/transcribe", chunks)
+        await asyncio.wait_for(task, 5)
+        assert _status(sent) == 413
+        assert state["calls"] <= app_module.config.MAX_PCM_BYTES // MIB + 2
+
+    asyncio.run(scenario())
+
+
+def test_saturated_intake_is_rejected_before_receiving_and_permits_are_released(monkeypatch):
+    monkeypatch.setattr(app_module.config, "MAX_INTAKE", 2, raising=False)
+
+    async def scenario():
+        eng = BlockingEngine()
+        eng.release.set()
+        _install(eng)
+        stuck = [await _asgi_post("/v1/transcribe", block=True) for _ in range(2)]
+        await _wait_for(lambda: all(s[2]["calls"] == 1 for s in stuck))
+        task, sent, state = await _asgi_post("/v1/transcribe", [b"\x01\x00"])
+        await asyncio.wait_for(task, 2)
+        assert _status(sent) == 429 and state["calls"] == 0
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_module.app), base_url="http://t") as client:
+            assert (await asyncio.wait_for(client.get("/health"), 1)).status_code == 200
+        for task, _, _ in stuck:
+            task.cancel()
+        await asyncio.gather(*(t for t, _, _ in stuck), return_exceptions=True)
+        ok, sent, _ = await _asgi_post("/v1/transcribe", [b"\x01\x00"])
+        await asyncio.wait_for(ok, 2)
+        assert _status(sent) == 200
+
+    asyncio.run(scenario())
+
+
+def test_client_disconnect_while_uploading_releases_the_intake_permit(monkeypatch):
+    monkeypatch.setattr(app_module.config, "MAX_INTAKE", 1, raising=False)
+
+    async def scenario():
+        eng = BlockingEngine()
+        eng.release.set()
+        _install(eng)
+        task, sent, _ = await _asgi_post("/v1/transcribe", [b"\x01\x00"] * 2 + [])
+        await asyncio.wait_for(task, 2)  # body ends in a disconnect after the chunks, never completing
+        again, sent2, _ = await _asgi_post("/v1/transcribe", [b"\x01\x00"])
+        await asyncio.wait_for(again, 2)
+        assert _status(sent2) == 200
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("/v1/transcribe", b"[echo]"),
+    ("/v1/transcribe/detailed", b"[echo]"),
+])
+def test_normal_audio_is_unchanged_plain_and_detailed(path, expected):
+    async def scenario():
+        _install(EchoEngine())
+        chunks = [b"\x01\x00" * 16000] * 3  # 3 s of 16 kHz audio, chunked
+        task, sent, _ = await _asgi_post(path, chunks)
+        await asyncio.wait_for(task, 5)
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+        assert _status(sent) == 200 and expected in body
 
     asyncio.run(scenario())

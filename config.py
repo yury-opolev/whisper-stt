@@ -39,3 +39,11 @@ CT2_MODEL_DIR = os.environ.get("WHISPER_CT2_MODEL_DIR", "/opt/models/ct2-whisper
 # turns 503 and, like a fatal CUDA error, the process exits once for a container restart
 # unless WHISPER_EXIT_ON_LOAD_FAILURE=0. 0 disables detection.
 INFERENCE_STALL_SECONDS = float(os.environ.get("WHISPER_INFERENCE_STALL_SECONDS", "120"))
+
+# Largest accepted request body: 8 MiB is over four minutes of 16 kHz mono s16le, far beyond a
+# voice utterance. Larger bodies are rejected with 413 without being buffered.
+MAX_PCM_BYTES = int(os.environ.get("WHISPER_MAX_PCM_BYTES", str(8 * 1024 * 1024)))
+
+# Requests allowed in flight (uploading, queued or running) before more are rejected with 429
+# without reading their bodies. Bounds buffered audio to MAX_INTAKE * MAX_PCM_BYTES.
+MAX_INTAKE = int(os.environ.get("WHISPER_MAX_INTAKE", "8"))

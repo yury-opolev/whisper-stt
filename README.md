@@ -126,6 +126,7 @@ A full queue returns 429 with `Retry-After`; a request queued longer than 30 sec
 returns 504 without starting inference. Disconnected/cancelled queued requests are
 skipped. Cancelling a running request does not free its slot until inference ends.
 The server bounds graceful shutdown to five seconds without joining a wedged worker.
+Request bodies are read incrementally and capped at WHISPER_MAX_PCM_BYTES (default 8 MiB, over four minutes of 16 kHz mono): larger ones get 413 without being buffered. At most WHISPER_MAX_INTAKE (default 8) requests are in flight; more get 429 before their body is read, and a permit is released when the request ends, is cancelled or the client disconnects.
 
 `/health` and `/info` expose `busy`, `queueDepth`, and `inferenceAgeSeconds`.
 A single inference running longer than `WHISPER_INFERENCE_STALL_SECONDS` (default 120, 0

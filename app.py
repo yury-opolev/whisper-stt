@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Callable
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from starlette.requests import ClientDisconnect
 
 import backend
 import config
@@ -33,6 +34,7 @@ _VERSION = json.loads((Path(__file__).parent / "version.json").read_text()).get(
 # Module-level engine handle, populated on startup.
 engine = None
 scheduler: InferenceScheduler | None = None
+_intake = 0  # requests in flight; only touched on the event loop, so no lock
 
 
 def _build_engine():
@@ -158,7 +160,35 @@ async def _run_inference(request: Request, call: Callable[[bytes], object]):
     """
     if _fatal():
         raise HTTPException(status_code=503, detail="engine has a fatal CUDA error")
-    pcm = await request.body()
+    global _intake
+    if _intake >= config.MAX_INTAKE:  # before touching the body: a flood must not buffer audio
+        raise HTTPException(status_code=429, detail="transcriber busy", headers={"Retry-After": "5"})
+    _intake += 1
+    try:
+        return await _infer(request, call)
+    finally:
+        _intake -= 1
+
+
+async def _read_pcm(request: Request) -> bytes:
+    """Body bytes, refusing more than MAX_PCM_BYTES (413) as they arrive."""
+    limit = config.MAX_PCM_BYTES
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        raise HTTPException(status_code=413, detail="audio too large")
+    body = bytearray()
+    try:
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > limit:
+                raise HTTPException(status_code=413, detail="audio too large")
+    except ClientDisconnect:
+        raise HTTPException(status_code=499, detail="client disconnected")
+    return bytes(body)
+
+
+async def _infer(request: Request, call: Callable[[bytes], object]):
+    pcm = await _read_pcm(request)
     try:
         return await scheduler.run(lambda: _invoke(call, pcm), request.is_disconnected)
     except Overloaded:
