@@ -70,3 +70,10 @@ def test_ct2_candidate_image_is_documented_as_unverified_until_a_gpu_smoke_test(
 def test_image_packages_the_evaluation_harness_for_the_documented_in_container_workflow():
     text = (Path(__file__).resolve().parents[1] / "Dockerfile").read_text()
     assert "COPY evaluation/ ./evaluation/" in text
+
+
+def test_release_publishes_the_ct2_backend_as_a_separately_tagged_image():
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "backend: transformers" in release and "backend: ctranslate2" in release
+    assert 'suffix: "-ct2"' in release and "suffix=${{ matrix.suffix }},onlatest=true" in release
+    assert "build-args: WHISPER_BACKEND=${{ matrix.backend }}" in release
