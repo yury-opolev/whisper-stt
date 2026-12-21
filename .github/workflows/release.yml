@@ -1,8 +1,10 @@
 name: release
 
-# Build and publish the GPU image to GHCR. The build number bumps on every run
+# Build and publish the GPU images to GHCR. The build number bumps on every run
 # (github.run_number), so the published semantic version is 0.1.<run_number>.
-# Consumers (Cortex docker-compose) pin a specific 0.1.<n> tag, 0.1, or :latest.
+# Two images per run, one backend each: Transformers (default) keeps the plain tags
+# (0.1.<n>, 0.1, latest); CTranslate2 gets the same tags with a -ct2 suffix.
+# Consumers (Cortex docker-compose) pin one of them by digest after the promotion gate.
 on:
   push:
     branches: [main]
@@ -15,6 +17,14 @@ jobs:
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: transformers
+            suffix: ""
+          - backend: ctranslate2
+            suffix: "-ct2"
     steps:
       - uses: actions/checkout@v4
       - name: Gate source quality before building models
@@ -48,6 +58,8 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/whisper-stt
+          flavor: |
+            suffix=${{ matrix.suffix }},onlatest=true
           tags: |
             type=raw,value=${{ steps.ver.outputs.version }}
             type=raw,value=0.1
@@ -58,5 +70,6 @@ jobs:
         with:
           context: .
           push: true
+          build-args: WHISPER_BACKEND=${{ matrix.backend }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

@@ -50,6 +50,10 @@ opt-in at build **and** runtime:
 docker build --build-arg WHISPER_BACKEND=ctranslate2 -t whisper-stt:ct2 .
 ```
 
+Releases publish both backends from the same commit: `ghcr.io/yury-opolev/whisper-stt:0.1.<n>`
+(also `0.1`, `latest`; Transformers) and `ghcr.io/yury-opolev/whisper-stt:0.1.<n>-ct2` (also
+`0.1-ct2`, `latest-ct2`; CTranslate2). Consumers pin one by digest after the gate below passes.
+
 The build installs `requirements-ct2.txt` (faster-whisper 1.2.1, ctranslate2 **4.6.0**, the
 CUDA 12.4 build matching this image's base; 4.9.x targets CUDA 12.8), converts
 `MODEL_ID@MODEL_REVISION` to FP16 CTranslate2 weights, writes `cortex-ct2.json` revision
@@ -111,10 +115,23 @@ and records it as `language` in the run file; the gate rejects baseline/candidat
 different languages (`language_mismatch`). Production sends whatever the Cortex speech
 configuration sets, so a deployment with a fixed language (e.g. `ru`) must run the evaluation
 with that same `--language`; `auto` evidence does not vouch for a configured-language
-deployment. **Docker Desktop/WSL blocker:** per-process GPU memory is typically N/A there, so
-the memory gate fails and no promotion evidence is produced. Run the evaluation inside the
-image on a host where `nvidia-smi` lists the benchmark PID (the `evaluation/` package and
-`corpus` are copied/mounted into the container for this), or collect evidence on native Linux.
+deployment. **Docker Desktop/WSL:** per-process GPU memory is typically N/A there, so by
+default the memory gate fails and no promotion evidence is produced. `compare
+--memory-unmeasured-ok` is an explicit waiver for such hosts: a run without per-process memory
+is reported as `memoryEvidence: "unmeasured"` instead of failing, memory can then neither
+regress nor carry promotion, so every language's p50 and p95 latency must be at least 15%
+better. The waiver is recorded in the report (`policy.memoryUnmeasuredOk`, `gate.waivers`);
+without the flag nothing changes. Hosts where `nvidia-smi` lists the benchmark PID (native
+Linux) should not use it. Run the evaluation inside the image (the `evaluation/` package is in
+the image; mount the corpus).
+
+**Synthetic corpus.** `python scripts/build_synthetic_corpus.py --out <folder>` builds a
+gate-sized corpus (24 en + 24 ru sentences, 12 non-speech clips) from a running uni-voices TTS
+sidecar (`--tts-url`, default `http://127.0.0.1:8000`; Kokoro for English, Silero for Russian)
+plus generated silence/noise/hum/clicks. References are the synthesized script text, so they
+are true by construction, and the manifest is marked `"synthetic": true`. It is clean read TTS
+speech, not recorded human speech: quote its results as such. Keep the folder outside git.
+
 The report records the effective policy (`policy`). Exit code 1 means the gate failed and the
 report then sets `promotionEvidence: false`. The backend stays off by default until a real
 corpus passes.
