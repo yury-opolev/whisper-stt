@@ -458,3 +458,57 @@ def test_run_records_the_language_actually_sent_and_the_gate_rejects_mixed_langu
     candidate = _cand(corpus)
     candidate["language"] = "ru"
     assert "language_mismatch" in gate.evaluate_gate(auto, candidate, 20)["reasons"]
+
+
+def _unmeasured():
+    return memory.PeakSampler(lambda: None, "process", "nvidia-smi", interval=60)
+
+
+def test_memory_waiver_reports_unmeasured_memory_instead_of_failing(tmp_path):
+    corpus = _corpus(tmp_path)
+    base = _run(corpus, sampler=_unmeasured())[0]
+    result = gate.evaluate_gate(base, _cand(corpus, sampler=_unmeasured()), 20, memory_unmeasured_ok=True)
+    assert result == {"passed": True, "reasons": [], "waivers": ["memory_unmeasured_ok"],
+                      "memoryEvidence": "unmeasured"}
+
+
+def test_memory_waiver_lets_latency_carry_but_never_unmeasured_memory(tmp_path):
+    corpus = _corpus(tmp_path)
+    base = _run(corpus, sampler=_unmeasured())[0]
+    cand = _cand(corpus, step=0.1, sampler=_unmeasured())
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True)
+    assert result["reasons"] == ["no_meaningful_improvement"] and result["memoryEvidence"] == "unmeasured"
+
+
+def test_memory_waiver_ignores_a_one_sided_measurement(tmp_path):
+    corpus = _corpus(tmp_path)
+    cand = _cand(corpus, step=0.1, sampler=_sampler(peak=1000.0))
+    result = gate.evaluate_gate(_run(corpus, sampler=_unmeasured())[0], cand, 20, memory_unmeasured_ok=True)
+    assert result["reasons"] == ["no_meaningful_improvement"] and result["memoryEvidence"] == "unmeasured"
+
+
+def test_memory_waiver_keeps_measured_memory_fully_judged(tmp_path):
+    corpus = _corpus(tmp_path)
+    cand = _cand(corpus, step=0.01, sampler=_sampler(peak=2500.0))
+    result = gate.evaluate_gate(_run(corpus)[0], cand, 20, memory_unmeasured_ok=True)
+    assert result["reasons"] == ["memory_regression"] and result["memoryEvidence"] == "process"
+
+
+def test_memory_waiver_never_hides_a_quality_regression(tmp_path):
+    corpus = _corpus(tmp_path)
+    hyps = _exact(corpus)
+    hyps[0] = "en wrong 0"
+    base = _run(corpus, sampler=_unmeasured())[0]
+    cand = _cand(corpus, hyps, sampler=_unmeasured())
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True)
+    assert result["passed"] is False and result["reasons"] == ["accuracy_regression:en"]
+
+
+def test_report_records_the_memory_waiver_in_its_policy(tmp_path):
+    corpus = _corpus(tmp_path)
+    base, cand = _run(corpus, sampler=_unmeasured())[0], _cand(corpus, sampler=_unmeasured())
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True)
+    report = gate.build_report(base, cand, result, 20, memory_unmeasured_ok=True)
+    assert report["policy"]["memoryUnmeasuredOk"] is True
+    assert report["gate"]["waivers"] == ["memory_unmeasured_ok"] and report["promotionEvidence"] is True
+    assert "memoryUnmeasuredOk" not in gate.build_report(base, cand, result, 20)["policy"]

@@ -188,3 +188,35 @@ def test_json_nan_in_a_run_file_cannot_produce_promotion_evidence(tmp_path):
     assert cli.main(["compare", "--baseline", base, "--candidate", cand, "--report", str(report)]) == 1
     body = json.loads(report.read_text(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
     assert body["promotionEvidence"] is False and body["gate"]["reasons"] == ["malformed_run"]
+
+
+def _unmeasured(_pid):
+    return memory.PeakSampler(lambda: None, "process", "nvidia-smi", interval=60)
+
+
+def _run_unmeasured(tmp_path, name, backend, step):
+    path = _corpus(tmp_path) if not (tmp_path / "m.json").exists() else str(tmp_path / "m.json")
+    out = tmp_path / f"{name}.json"
+    assert cli.main(["run", "--manifest", path, "--out", str(out)],
+                    build_engine=lambda: FakeEngine(path, backend), memory_factory=_unmeasured,
+                    clock=_Clock(step)) == 0
+    return str(out)
+
+
+def test_compare_without_the_waiver_fails_on_unmeasured_memory(tmp_path):
+    base = _run_unmeasured(tmp_path, "b", "transformers", 0.1)
+    cand = _run_unmeasured(tmp_path, "c", "ctranslate2", 0.05)
+    report = tmp_path / "r.json"
+    assert cli.main(["compare", "--baseline", base, "--candidate", cand, "--report", str(report)]) == 1
+    assert "memory_incomplete" in json.loads(report.read_text())["gate"]["reasons"]
+
+
+def test_compare_with_the_waiver_promotes_on_latency_and_records_it(tmp_path):
+    base = _run_unmeasured(tmp_path, "b", "transformers", 0.1)
+    cand = _run_unmeasured(tmp_path, "c", "ctranslate2", 0.05)
+    report = tmp_path / "r.json"
+    argv = ["compare", "--baseline", base, "--candidate", cand, "--report", str(report), "--memory-unmeasured-ok"]
+    assert cli.main(argv) == 0
+    body = json.loads(report.read_text())
+    assert body["promotionEvidence"] is True and body["policy"]["memoryUnmeasuredOk"] is True
+    assert body["gate"]["memoryEvidence"] == "unmeasured"

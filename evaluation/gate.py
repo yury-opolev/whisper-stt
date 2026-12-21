@@ -2,6 +2,11 @@
 
 Everything is judged on the production `detailed` path; the plain final pass is reported
 separately. Passing is necessary, not sufficient, evidence; reasons are codes, never content.
+
+`memory_unmeasured_ok` is an explicit, recorded waiver for hosts where per-process GPU memory
+cannot be read (Docker Desktop/WSL report N/A). With it, a run without usable per-process
+memory is reported as "unmeasured" instead of failing, memory is then ignored entirely (it can
+neither regress nor carry promotion) and the latency improvement alone must carry it.
 """
 import math
 
@@ -14,6 +19,7 @@ REQUIRED_PATH = "detailed"
 MIN_IMPROVEMENT = 0.15
 _EPSILON = 1e-9
 _LATENCY_KEYS = ("latencyP50Ms", "latencyP95Ms")
+MEMORY_WAIVER = "memory_unmeasured_ok"
 
 
 def _count(value) -> bool:
@@ -90,7 +96,12 @@ def _memory_problem(memory: dict) -> list[str]:
     return []
 
 
-def _run_problems(run: dict, minimum: int) -> list[str]:
+def _memory_usable(baseline: dict, candidate: dict, waived: bool) -> bool:
+    """Without the waiver memory is always judged; with it only when both runs measured it."""
+    return not waived or not (_memory_problem(baseline["memory"]) or _memory_problem(candidate["memory"]))
+
+
+def _run_problems(run: dict, minimum: int, waived: bool) -> list[str]:
     path = run["paths"].get(REQUIRED_PATH)
     if path is None:
         return ["detailed_path_missing"]
@@ -101,7 +112,7 @@ def _run_problems(run: dict, minimum: int) -> list[str]:
         problems.append("not_cuda")
     if not _latency_ok(path):
         problems.append("latency_unmeasured")
-    return problems + _memory_problem(run["memory"])
+    return problems + ([] if waived else _memory_problem(run["memory"]))
 
 
 def _identity_problems(baseline: dict, candidate: dict) -> list[str]:
@@ -169,16 +180,19 @@ def _latency_improved(base: dict, cand: dict) -> bool:
     )
 
 
-def _speed_memory_reasons(baseline: dict, candidate: dict, other_reasons: list[str]) -> list[str]:
+def _speed_memory_reasons(
+    baseline: dict, candidate: dict, other_reasons: list[str], memory_usable: bool
+) -> list[str]:
     """Candidate must not be slower or larger, and must be meaningfully better in one of them."""
     base, cand = baseline["paths"][REQUIRED_PATH], candidate["paths"][REQUIRED_PATH]
     base_peak, cand_peak = baseline["memory"]["peakMb"], candidate["memory"]["peakMb"]
     reasons = _latency_regressions(base, cand)
-    if base_peak and cand_peak and cand_peak > base_peak:
+    if memory_usable and base_peak and cand_peak and cand_peak > base_peak:
         reasons.append("memory_regression")
     if other_reasons or reasons:
         return reasons
-    if not (_latency_improved(base, cand) or _better(cand_peak, base_peak)):
+    memory_better = memory_usable and _better(cand_peak, base_peak)
+    if not (_latency_improved(base, cand) or memory_better):
         reasons.append("no_meaningful_improvement")
     return reasons
 
@@ -187,28 +201,37 @@ def _dedupe(reasons: list[str]) -> list[str]:
     return list(dict.fromkeys(reasons))
 
 
-def _evaluate(baseline: dict, candidate: dict, minimum: int) -> list[str]:
+def _evaluate(baseline: dict, candidate: dict, minimum: int, waived: bool) -> list[str]:
     reasons = _identity_problems(baseline, candidate)
     for run in (baseline, candidate):
-        reasons += _run_problems(run, minimum)
+        reasons += _run_problems(run, minimum, waived)
     base_path = baseline["paths"].get(REQUIRED_PATH)
     cand_path = candidate["paths"].get(REQUIRED_PATH)
     if base_path and cand_path:
         reasons += _regressions(base_path, cand_path)
-        reasons += _speed_memory_reasons(baseline, candidate, reasons)
+        usable = _memory_usable(baseline, candidate, waived)
+        reasons += _speed_memory_reasons(baseline, candidate, reasons, usable)
     return _dedupe(reasons)
 
 
-def evaluate_gate(baseline: dict, candidate: dict, min_per_language: int) -> dict:
+def _waiver(baseline: dict, candidate: dict) -> dict:
+    usable = _memory_usable(baseline, candidate, True)
+    return {"waivers": [MEMORY_WAIVER], "memoryEvidence": "process" if usable else "unmeasured"}
+
+
+def evaluate_gate(
+    baseline: dict, candidate: dict, min_per_language: int, memory_unmeasured_ok: bool = False
+) -> dict:
     if min_per_language < FLOOR_PER_LANGUAGE:
         raise ValueError(f"per-language minimum cannot be below the floor of {FLOOR_PER_LANGUAGE}")
     if not (_well_formed(baseline) and _well_formed(candidate)):
         return {"passed": False, "reasons": ["malformed_run"]}
     try:
-        reasons = _evaluate(baseline, candidate, min_per_language)
+        reasons = _evaluate(baseline, candidate, min_per_language, memory_unmeasured_ok)
+        extra = _waiver(baseline, candidate) if memory_unmeasured_ok else {}
     except (KeyError, TypeError, ZeroDivisionError, AttributeError):
-        reasons = ["malformed_run"]
-    return {"passed": not reasons, "reasons": reasons}
+        reasons, extra = ["malformed_run"], {}
+    return {"passed": not reasons, "reasons": reasons, **extra}
 
 
 def _plain_report(baseline: dict, candidate: dict) -> dict:
@@ -218,25 +241,34 @@ def _plain_report(baseline: dict, candidate: dict) -> dict:
     return {"measured": True, "regressions": _language_regressions(base, cand)}
 
 
-def build_report(baseline: dict, candidate: dict, result: dict, min_per_language: int) -> dict:
+def _policy(min_per_language: int, memory_unmeasured_ok: bool) -> dict:
+    policy = {
+        "minPerLanguage": min_per_language,
+        "perLanguageFloor": FLOOR_PER_LANGUAGE,
+        "minNonSpeech": MIN_NON_SPEECH,
+        "requiredPath": REQUIRED_PATH,
+        "baselineBackend": "transformers",
+        "candidateBackend": "ctranslate2",
+        "pinnedRevision": config.MODEL_REVISION,
+        "memoryScopeRequired": "process",
+        "minImprovement": MIN_IMPROVEMENT,
+        "latencyRegressionAllowed": False,
+        "memoryRegressionAllowed": False,
+        "improvementRequired": "all-language p50 and p95 latency, or peak memory, at least minImprovement better",
+    }
+    if memory_unmeasured_ok:
+        policy["memoryUnmeasuredOk"] = True
+        policy["improvementRequired"] += "; peak memory counts only when both runs measured it per process"
+    return policy
+
+
+def build_report(baseline: dict, candidate: dict, result: dict, min_per_language: int,
+                 memory_unmeasured_ok: bool = False) -> dict:
     malformed = result["reasons"] == ["malformed_run"]
     plain = None if malformed else _plain_report(baseline, candidate)
     return {
         "format": 2,
-        "policy": {
-            "minPerLanguage": min_per_language,
-            "perLanguageFloor": FLOOR_PER_LANGUAGE,
-            "minNonSpeech": MIN_NON_SPEECH,
-            "requiredPath": REQUIRED_PATH,
-            "baselineBackend": "transformers",
-            "candidateBackend": "ctranslate2",
-            "pinnedRevision": config.MODEL_REVISION,
-            "memoryScopeRequired": "process",
-            "minImprovement": MIN_IMPROVEMENT,
-            "latencyRegressionAllowed": False,
-            "memoryRegressionAllowed": False,
-            "improvementRequired": "all-language p50 and p95 latency, or peak memory, at least minImprovement better",
-        },
+        "policy": _policy(min_per_language, memory_unmeasured_ok),
         "baseline": None if malformed else baseline,
         "candidate": None if malformed else candidate,
         "gate": result,

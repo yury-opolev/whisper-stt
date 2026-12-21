@@ -4,6 +4,7 @@
     WHISPER_BACKEND=transformers python -m evaluation run --manifest M --out base.json
     WHISPER_BACKEND=ctranslate2  python -m evaluation run --manifest M --out cand.json
     python -m evaluation compare --baseline base.json --candidate cand.json --report report.json
+    python -m evaluation compare ... --memory-unmeasured-ok   # Docker Desktop/WSL waiver, recorded
 
 Runs happen in separate processes so only one GPU model is ever loaded. Audio never leaves
 the machine and output contains counts and timings only. The per-language minimum has a
@@ -56,9 +57,10 @@ def _run(args, build_engine, memory_factory) -> int:
 def _compare(args, build_engine, memory_factory) -> int:
     with open(args.baseline, encoding="utf-8") as b, open(args.candidate, encoding="utf-8") as c:
         baseline, candidate = json.load(b), json.load(c)
-    result = gate.evaluate_gate(baseline, candidate, args.min_per_language)
+    waived = args.memory_unmeasured_ok
+    result = gate.evaluate_gate(baseline, candidate, args.min_per_language, memory_unmeasured_ok=waived)
     with open(args.report, "w", encoding="utf-8") as handle:
-        report = gate.build_report(baseline, candidate, result, args.min_per_language)
+        report = gate.build_report(baseline, candidate, result, args.min_per_language, memory_unmeasured_ok=waived)
         json.dump(report, handle, indent=2, allow_nan=False)
     print(json.dumps(result))
     return 0 if result["passed"] else 1
@@ -79,6 +81,11 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--min-per-language", type=int, default=manifest.MIN_PER_LANGUAGE)
     sub.choices["run"].add_argument("--paths", default=",".join(runner.PATHS))
     sub.choices["run"].add_argument("--language", default="auto")
+    sub.choices["compare"].add_argument(
+        "--memory-unmeasured-ok", action="store_true",
+        help="Docker Desktop/WSL waiver: report missing per-process GPU memory as unmeasured "
+             "instead of failing; latency alone must then carry promotion. Recorded in the report.",
+    )
     return parser
 
 
