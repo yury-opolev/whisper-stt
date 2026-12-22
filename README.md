@@ -139,7 +139,9 @@ takes a seeded sample of up to `--per-language` (300) clips of at most 30 s from
 (CC-BY-4.0; references are the `raw_transcription` column), plus `--noise-clips` (60)
 [ESC-50](https://github.com/karolpiczak/ESC-50) environmental sounds (CC BY-NC 3.0: private
 evaluation only; no human or animal voices) and the 12 generated silence/noise clips. Audio is
-resampled to 16 kHz mono with `ffmpeg` (on `PATH`, built with libopus). `--opus` round-trips
+resampled to 16 kHz mono with `ffmpeg` (on `PATH`, built with libopus). Speech clips are leveled
+to about -23 dBFS RMS (peak-limited), as Discord's automatic gain control would, because many FLEURS
+recordings are quiet enough to be dropped by the silence gate. `--opus` round-trips
 every clip through libopus as Discord sends it (48 kHz stereo, 64 kbps VBR, 20 ms frames).
 Each clip records `source` and `license`, and `ATTRIBUTION.txt` is written beside the manifest.
 FLEURS references contain digits, so absolute WER includes number-formatting differences; compare
