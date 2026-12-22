@@ -598,3 +598,17 @@ def test_report_policy_records_tolerance_only_when_on():
     off = gate.build_report(base, cand, {"passed": True, "reasons": []}, 20)
     assert on["policy"]["tolerance"] == {"werAbs": 0.005, "nonSpeechHallucinationAbs": 0.10, "minP50Improvement": 0.30}
     assert "tolerance" not in off["policy"]
+
+
+def test_memory_regression_still_fails_when_a_regression_is_tolerated():
+    base, cand = _pair()
+    cand["memory"]["peakMb"] = 2500.0
+    result = gate.evaluate_gate(base, cand, 20, tolerance=True)
+    assert not result["passed"] and "memory_regression" in result["reasons"]
+
+
+def test_memory_cannot_carry_a_tolerated_regression():
+    base, cand = _pair(cand_p50=(2423, 1467), cand_p95=(4394, 6650 * 0.84))
+    cand["memory"]["peakMb"] = 1000.0
+    result = gate.evaluate_gate(base, cand, 20, tolerance=True)
+    assert "insufficient_improvement_for_tolerance" in result["reasons"] and not result["passed"]

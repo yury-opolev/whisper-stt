@@ -202,7 +202,8 @@ def _p50_carries_tolerance(base: dict, cand: dict) -> bool:
 
 
 def _speed_memory_reasons(
-    baseline: dict, candidate: dict, other_reasons: list[str], memory_usable: bool
+    baseline: dict, candidate: dict, other_reasons: list[str], memory_usable: bool,
+    memory_can_improve: bool = True,
 ) -> list[str]:
     """Candidate must not be slower or larger, and must be meaningfully better in one of them."""
     base, cand = baseline["paths"][REQUIRED_PATH], candidate["paths"][REQUIRED_PATH]
@@ -212,7 +213,7 @@ def _speed_memory_reasons(
         reasons.append("memory_regression")
     if other_reasons or reasons:
         return reasons
-    memory_better = memory_usable and _better(cand_peak, base_peak)
+    memory_better = memory_usable and memory_can_improve and _better(cand_peak, base_peak)
     if not (_latency_improved(base, cand) or memory_better):
         reasons.append("no_meaningful_improvement")
     return reasons
@@ -230,9 +231,9 @@ def _evaluate(baseline: dict, candidate: dict, minimum: int, waived: bool, toler
     cand_path = candidate["paths"].get(REQUIRED_PATH)
     if base_path and cand_path:
         reasons += _regressions(base_path, cand_path, tolerated)
-        # Tolerated regressions must be carried by latency; memory cannot carry them.
-        usable = _memory_usable(baseline, candidate, waived) and not tolerated
-        reasons += _speed_memory_reasons(baseline, candidate, reasons, usable)
+        usable = _memory_usable(baseline, candidate, waived)
+        # Tolerated regressions must be carried by latency; memory still cannot regress.
+        reasons += _speed_memory_reasons(baseline, candidate, reasons, usable, not tolerated)
         if tolerated and not _p50_carries_tolerance(base_path, cand_path):
             reasons.append("insufficient_improvement_for_tolerance")
     return _dedupe(reasons)
