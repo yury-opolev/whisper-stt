@@ -220,3 +220,14 @@ def test_compare_with_the_waiver_promotes_on_latency_and_records_it(tmp_path):
     body = json.loads(report.read_text())
     assert body["promotionEvidence"] is True and body["policy"]["memoryUnmeasuredOk"] is True
     assert body["gate"]["memoryEvidence"] == "unmeasured"
+
+def test_compare_tolerance_flag_is_plumbed_and_recorded(tmp_path):
+    base = _run_unmeasured(tmp_path, "b", "transformers", 0.1)
+    cand = _run_unmeasured(tmp_path, "c", "ctranslate2", 0.05)
+    report = tmp_path / "r.json"
+    argv = ["compare", "--baseline", base, "--candidate", cand, "--report", str(report),
+            "--memory-unmeasured-ok", "--tolerance"]
+    assert cli.main(argv) == 0
+    body = json.loads(report.read_text())
+    assert body["policy"]["tolerance"]["werAbs"] == 0.005
+    assert body["gate"]["waivers"] == ["memory_unmeasured_ok", "tolerance"] and body["gate"]["tolerated"] == []
