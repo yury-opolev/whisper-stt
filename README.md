@@ -132,6 +132,19 @@ plus generated silence/noise/hum/clicks. References are the synthesized script t
 are true by construction, and the manifest is marked `"synthetic": true`. It is clean read TTS
 speech, not recorded human speech: quote its results as such. Keep the folder outside git.
 
+**Open-data corpus (recorded human speech).**
+`python scripts/build_open_corpus.py --out <folder> --opus` needs no TTS sidecar and no token. It
+takes a seeded sample of up to `--per-language` (300) clips of at most 30 s from the Google
+[FLEURS](https://huggingface.co/datasets/google/fleurs) `en_us` and `ru_ru` test splits
+(CC-BY-4.0; references are the `raw_transcription` column), plus `--noise-clips` (60)
+[ESC-50](https://github.com/karolpiczak/ESC-50) environmental sounds (CC BY-NC 3.0: private
+evaluation only; no human or animal voices) and the 12 generated silence/noise clips. Audio is
+resampled to 16 kHz mono with `ffmpeg` (on `PATH`, built with libopus). `--opus` round-trips
+every clip through libopus as Discord sends it (48 kHz stereo, 64 kbps VBR, 20 ms frames).
+Each clip records `source` and `license`, and `ATTRIBUTION.txt` is written beside the manifest.
+FLEURS references contain digits, so absolute WER includes number-formatting differences; compare
+backends on the same corpus. Keep the folder outside git.
+
 The report records the effective policy (`policy`). Exit code 1 means the gate failed and the
 report then sets `promotionEvidence: false`. The backend stays off by default until a real
 corpus passes.
