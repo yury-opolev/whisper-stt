@@ -93,6 +93,19 @@ def test_opus_roundtrip_keeps_length_and_alignment_but_is_lossy():
     assert _rms(difference) < 0.3 * _rms(source)
 
 
+@pytest.mark.parametrize("amplitude", [30, 30000])
+def test_speech_level_is_normalized_so_quiet_recordings_pass_the_silence_gate(amplitude):
+    leveled = corpus.normalize_level(array.array("h", [amplitude, -amplitude] * 800))
+    assert _rms(leveled) / 32768 == pytest.approx(corpus.SPEECH_RMS, rel=0.01)
+
+
+def test_leveling_never_clips_and_leaves_digital_silence_alone():
+    peaky = array.array("h", [10] * 999 + [1000])
+    assert max(corpus.normalize_level(peaky)) == pytest.approx(0.97 * 32767, abs=1)
+    silence = array.array("h", [0] * 100)
+    assert corpus.normalize_level(silence) == silence
+
+
 def _fake_sources(count=25):
     lines = ["filename,fold,target,category,esc10,src_file,take"]
     lines += [f"n{i}.wav,1,0,{('rain', 'engine', 'wind')[i % 3]},False,1,A" for i in range(45)]
@@ -136,7 +149,7 @@ def test_build_passes_every_clip_through_the_codec_only_when_asked(tmp_path, opu
     assert body["opusRoundTrip"] is opus
     assert body["clips"][0]["reference"].startswith('He said "no"')
     with wave.open(str(tmp_path / body["clips"][0]["file"]), "rb") as clip:
-        assert array.array("h", clip.readframes(1))[0] == (101 if opus else 100)
+        assert array.array("h", clip.readframes(1))[0] == (101 if opus else round(corpus.SPEECH_RMS * 32767))
 
 
 def test_a_failed_build_leaves_no_reusable_manifest(tmp_path):

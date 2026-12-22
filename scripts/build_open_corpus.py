@@ -14,6 +14,7 @@ import array
 import csv
 import io
 import json
+import math
 import os
 import random
 import shutil
@@ -38,6 +39,8 @@ FLEURS_CONFIGS = {"en": "en_us", "ru": "ru_ru"}
 ESC_REVISION = "33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6"
 ESC_URL = f"https://raw.githubusercontent.com/karolpiczak/ESC-50/{ESC_REVISION}"
 MAX_SECONDS = 30
+SPEECH_RMS = 0.07  # about -23 dBFS
+PEAK_LIMIT = 0.97
 # ESC-50's "natural soundscapes", "interior" and "exterior" groups; the "human, non-speech"
 # and "animals" groups are left out because they contain vocalisations.
 NOISE_CATEGORIES = frozenset((
@@ -141,6 +144,23 @@ def decode_pcm16(data: bytes, ffmpeg: str) -> array.array:
     return _from_le(_ffmpeg(ffmpeg, (), PCM_ARGS, data))
 
 
+def normalize_level(samples: array.array) -> array.array:
+    """Scale speech to SPEECH_RMS without clipping, as Discord's automatic gain control would.
+
+    Many FLEURS recordings are so quiet that the sidecar's silence gate would drop them.
+    """
+    peak = max(map(abs, samples), default=0)
+    if peak == 0:
+        return array.array("h", samples)
+    rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+    gain = min(SPEECH_RMS * 32767 / rms, PEAK_LIMIT * 32767 / peak)
+    return array.array("h", (round(s * gain) for s in samples))
+
+
+def _leveled_speech(codec: "Codec", audio: bytes) -> array.array:
+    return normalize_level(codec.decode(audio))
+
+
 def opus_roundtrip(samples: array.array, ffmpeg: str) -> array.array:
     """16 kHz mono -> Discord-like Opus -> 16 kHz mono, same number of samples."""
     raw = array.array("h", samples)
@@ -227,7 +247,7 @@ def _speech_jobs(sources: Sources, codec: Codec, options: Options) -> list:
         for row, audio in sources.fleurs(language, select):
             entry = _entry(f"{language}/{row.filename}", FLEURS_CREDIT,
                            language=language, reference=row.reference, category="speech")
-            jobs.append((entry, partial(codec.decode, audio)))
+            jobs.append((entry, partial(_leveled_speech, codec, audio)))
     return jobs
 
 
@@ -246,7 +266,7 @@ def _noise_jobs(sources: Sources, codec: Codec, options: Options) -> list:
 
 
 def _attribution(opus: bool) -> str:
-    changes = "resampled to 16 kHz mono 16-bit WAV" + (", then an Opus encode/decode round trip" if opus else "")
+    changes = "resampled to 16 kHz mono 16-bit WAV, speech level normalized" + (", then an Opus encode/decode round trip" if opus else "")
     lines = ["Private speech-to-text evaluation corpus. Do not redistribute or use commercially.", ""]
     lines += [f"- {source}. Licence: {licence}." for source, licence in (FLEURS_CREDIT, ESC_CREDIT)]
     lines += ["  Per-recording ESC-50 credits are in its LICENSE file (cached next to the audio).",
