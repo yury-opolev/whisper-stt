@@ -5,6 +5,7 @@
     WHISPER_BACKEND=ctranslate2  python -m evaluation run --manifest M --out cand.json
     python -m evaluation compare --baseline base.json --candidate cand.json --report report.json
     python -m evaluation compare ... --memory-unmeasured-ok   # Docker Desktop/WSL waiver, recorded
+    python -m evaluation compare ... --tolerance              # bounded accuracy tolerance, recorded
 
 Runs happen in separate processes so only one GPU model is ever loaded. Audio never leaves
 the machine and output contains counts and timings only. The per-language minimum has a
@@ -58,9 +59,11 @@ def _compare(args, build_engine, memory_factory) -> int:
     with open(args.baseline, encoding="utf-8") as b, open(args.candidate, encoding="utf-8") as c:
         baseline, candidate = json.load(b), json.load(c)
     waived = args.memory_unmeasured_ok
-    result = gate.evaluate_gate(baseline, candidate, args.min_per_language, memory_unmeasured_ok=waived)
+    result = gate.evaluate_gate(baseline, candidate, args.min_per_language, memory_unmeasured_ok=waived,
+                                tolerance=args.tolerance)
     with open(args.report, "w", encoding="utf-8") as handle:
-        report = gate.build_report(baseline, candidate, result, args.min_per_language, memory_unmeasured_ok=waived)
+        report = gate.build_report(baseline, candidate, result, args.min_per_language, memory_unmeasured_ok=waived,
+                                   tolerance=args.tolerance)
         json.dump(report, handle, indent=2, allow_nan=False)
     print(json.dumps(result))
     return 0 if result["passed"] else 1
@@ -86,8 +89,13 @@ def _parser() -> argparse.ArgumentParser:
         help="Docker Desktop/WSL waiver: report missing per-process GPU memory as unmeasured "
              "instead of failing; latency alone must then carry promotion. Recorded in the report.",
     )
+    sub.choices["compare"].add_argument(
+        "--tolerance", action="store_true",
+        help="Opt-in tolerance: per-language WER up to +0.5 pp and non-speech hallucination up to +10 pp "
+             "are listed as tolerated instead of failing, if every language's p50 is also 30% faster. "
+             "Recorded in the report.",
+    )
     return parser
-
 
 def main(argv=None, build_engine=_default_build_engine, memory_factory=memory.process_sampler,
          clock=time.perf_counter) -> int:

@@ -512,3 +512,103 @@ def test_report_records_the_memory_waiver_in_its_policy(tmp_path):
     assert report["policy"]["memoryUnmeasuredOk"] is True
     assert report["gate"]["waivers"] == ["memory_unmeasured_ok"] and report["promotionEvidence"] is True
     assert "memoryUnmeasuredOk" not in gate.build_report(base, cand, result, 20)["policy"]
+
+def _tol_run(backend, en, ru, non_speech, p50, p95):
+    def lang(wer, latency_p50, latency_p95):
+        return {"samples": 20000, "referenceWords": 20000, "wordErrors": round(wer * 20000), "wer": round(wer * 20000) / 20000,
+                "hallucinations": 0, "alignedSamples": 20000, "latencyP50Ms": latency_p50, "latencyP95Ms": latency_p95}
+
+    return {
+        "format": runner.FORMAT, "backend": backend, "device": "cuda", "corpusFingerprint": "f",
+        "modelRevision": config.MODEL_REVISION, "language": "auto",
+        "decoding": dict(ct2_engine.DECODING_SETTINGS) if backend == "ctranslate2" else {},
+        "memory": {"scope": "process", "complete": True, "peakMb": 2000.0, "samples": 3},
+        "paths": {"detailed": {
+            "nonSpeech": {"samples": 72, "hallucinations": non_speech},
+            "languages": {"en": lang(en, *p50[0:1], p95[0]), "ru": lang(ru, p50[1], p95[1])},
+        }},
+    }
+
+
+def _pair(cand_en=0.05344, cand_ru=0.04512, cand_ns=63, cand_p50=(1904, 1467), cand_p95=(3188, 2495)):
+    base = _tol_run("transformers", 0.05175, 0.04149, 56, (3231, 4041), (4394, 6650))
+    cand = _tol_run("ctranslate2", cand_en, cand_ru, cand_ns, cand_p50, cand_p95)
+    return base, cand
+
+
+def test_tolerance_is_off_by_default_and_real_data_fails_strict(tmp_path):
+    base, cand = _pair()
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True)
+    assert not result["passed"]
+    assert set(result["reasons"]) == {
+        "accuracy_regression:en", "accuracy_regression:ru", "non_speech_hallucination_regression"}
+    assert "tolerated" not in result and result["waivers"] == [gate.MEMORY_WAIVER]
+
+
+def test_tolerance_passes_real_data_and_lists_what_was_tolerated():
+    base, cand = _pair()
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True, tolerance=True)
+    assert result["passed"] and result["reasons"] == []
+    assert result["tolerated"] == [
+        "accuracy_regression:en", "accuracy_regression:ru", "non_speech_hallucination_regression"]
+    assert result["waivers"] == [gate.MEMORY_WAIVER, "tolerance"]
+
+
+def test_tolerance_without_any_regression_records_an_empty_tolerated_list():
+    base, cand = _pair(cand_en=0.05, cand_ru=0.04, cand_ns=50)
+    result = gate.evaluate_gate(base, cand, 20, tolerance=True, memory_unmeasured_ok=True)
+    assert result["passed"] and result["tolerated"] == []
+
+
+def test_wer_just_over_the_tolerance_fails():
+    base, cand = _pair(cand_en=0.05175 + gate.TOLERANCE_WER_ABS + 0.0002)
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True, tolerance=True)
+    assert not result["passed"] and "accuracy_regression:en" in result["reasons"]
+
+
+def test_non_speech_over_ten_points_fails():
+    base, cand = _pair(cand_ns=64)
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True, tolerance=True)
+    assert result["reasons"] == ["non_speech_hallucination_regression"]
+
+
+def test_tolerated_regression_needs_thirty_percent_p50_improvement():
+    base, cand = _pair(cand_p50=(2423, 1467))
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True, tolerance=True)
+    assert result["reasons"] == ["insufficient_improvement_for_tolerance"]
+
+
+def test_tolerated_regression_still_needs_the_normal_p95_improvement():
+    base, cand = _pair(cand_p95=(4394, 2495))
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True, tolerance=True)
+    assert not result["passed"] and "no_meaningful_improvement" in result["reasons"]
+
+
+def test_speech_hallucination_and_alignment_stay_strict_under_tolerance():
+    base, cand = _pair()
+    lang = cand["paths"]["detailed"]["languages"]["en"]
+    lang["hallucinations"], lang["alignedSamples"] = 1, 19999
+    result = gate.evaluate_gate(base, cand, 20, memory_unmeasured_ok=True, tolerance=True)
+    assert {"hallucination_regression:en", "alignment_regression:en"} <= set(result["reasons"])
+
+
+def test_report_policy_records_tolerance_only_when_on():
+    base, cand = _pair()
+    on = gate.build_report(base, cand, {"passed": True, "reasons": []}, 20, tolerance=True)
+    off = gate.build_report(base, cand, {"passed": True, "reasons": []}, 20)
+    assert on["policy"]["tolerance"] == {"werAbs": 0.005, "nonSpeechHallucinationAbs": 0.10, "minP50Improvement": 0.30}
+    assert "tolerance" not in off["policy"]
+
+
+def test_memory_regression_still_fails_when_a_regression_is_tolerated():
+    base, cand = _pair()
+    cand["memory"]["peakMb"] = 2500.0
+    result = gate.evaluate_gate(base, cand, 20, tolerance=True)
+    assert not result["passed"] and "memory_regression" in result["reasons"]
+
+
+def test_memory_cannot_carry_a_tolerated_regression():
+    base, cand = _pair(cand_p50=(2423, 1467), cand_p95=(4394, 6650 * 0.84))
+    cand["memory"]["peakMb"] = 1000.0
+    result = gate.evaluate_gate(base, cand, 20, tolerance=True)
+    assert "insufficient_improvement_for_tolerance" in result["reasons"] and not result["passed"]

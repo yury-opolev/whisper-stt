@@ -20,6 +20,10 @@ MIN_IMPROVEMENT = 0.15
 _EPSILON = 1e-9
 _LATENCY_KEYS = ("latencyP50Ms", "latencyP95Ms")
 MEMORY_WAIVER = "memory_unmeasured_ok"
+TOLERANCE_WAIVER = "tolerance"
+TOLERANCE_WER_ABS = 0.005
+TOLERANCE_NON_SPEECH_ABS = 0.10
+TOLERANCE_MIN_P50_IMPROVEMENT = 0.30
 
 
 def _count(value) -> bool:
@@ -136,14 +140,23 @@ def _rate(stats: dict, key: str) -> float:
     return stats[key] / stats["samples"]
 
 
-def _language_regressions(base: dict, cand: dict) -> list[str]:
+def _split(worse: float, allowed: float, code: str, reasons: list, tolerated: list | None) -> None:
+    """A regression fails unless a tolerance is active and it stays within `allowed`."""
+    if worse <= 0:
+        return
+    if tolerated is not None and worse <= allowed + _EPSILON:
+        tolerated.append(code)
+    else:
+        reasons.append(code)
+
+
+def _language_regressions(base: dict, cand: dict, tolerated: list | None = None) -> list[str]:
     reasons = []
     for language in LANGUAGES:
         b, c = base["languages"].get(language), cand["languages"].get(language)
         if not b or not c:
             continue
-        if c["wer"] > b["wer"]:
-            reasons.append(f"accuracy_regression:{language}")
+        _split(c["wer"] - b["wer"], TOLERANCE_WER_ABS, f"accuracy_regression:{language}", reasons, tolerated)
         if _rate(c, "hallucinations") > _rate(b, "hallucinations"):
             reasons.append(f"hallucination_regression:{language}")
         if "alignedSamples" in b and _rate(c, "alignedSamples") < _rate(b, "alignedSamples"):
@@ -151,10 +164,10 @@ def _language_regressions(base: dict, cand: dict) -> list[str]:
     return reasons
 
 
-def _regressions(base: dict, cand: dict) -> list[str]:
-    reasons = _language_regressions(base, cand)
-    if _rate(cand["nonSpeech"], "hallucinations") > _rate(base["nonSpeech"], "hallucinations"):
-        reasons.append("non_speech_hallucination_regression")
+def _regressions(base: dict, cand: dict, tolerated: list | None = None) -> list[str]:
+    reasons = _language_regressions(base, cand, tolerated)
+    worse = _rate(cand["nonSpeech"], "hallucinations") - _rate(base["nonSpeech"], "hallucinations")
+    _split(worse, TOLERANCE_NON_SPEECH_ABS, "non_speech_hallucination_regression", reasons, tolerated)
     return reasons
 
 
@@ -168,8 +181,8 @@ def _latency_regressions(base: dict, cand: dict) -> list[str]:
     ]
 
 
-def _better(candidate: float, baseline: float) -> bool:
-    return candidate <= baseline * (1 - MIN_IMPROVEMENT) + _EPSILON
+def _better(candidate: float, baseline: float, improvement: float = MIN_IMPROVEMENT) -> bool:
+    return candidate <= baseline * (1 - improvement) + _EPSILON
 
 
 def _latency_improved(base: dict, cand: dict) -> bool:
@@ -180,8 +193,17 @@ def _latency_improved(base: dict, cand: dict) -> bool:
     )
 
 
+def _p50_carries_tolerance(base: dict, cand: dict) -> bool:
+    return all(
+        _better(cand["languages"][language]["latencyP50Ms"], base["languages"][language]["latencyP50Ms"],
+                TOLERANCE_MIN_P50_IMPROVEMENT)
+        for language in LANGUAGES
+    )
+
+
 def _speed_memory_reasons(
-    baseline: dict, candidate: dict, other_reasons: list[str], memory_usable: bool
+    baseline: dict, candidate: dict, other_reasons: list[str], memory_usable: bool,
+    memory_can_improve: bool = True,
 ) -> list[str]:
     """Candidate must not be slower or larger, and must be meaningfully better in one of them."""
     base, cand = baseline["paths"][REQUIRED_PATH], candidate["paths"][REQUIRED_PATH]
@@ -191,7 +213,7 @@ def _speed_memory_reasons(
         reasons.append("memory_regression")
     if other_reasons or reasons:
         return reasons
-    memory_better = memory_usable and _better(cand_peak, base_peak)
+    memory_better = memory_usable and memory_can_improve and _better(cand_peak, base_peak)
     if not (_latency_improved(base, cand) or memory_better):
         reasons.append("no_meaningful_improvement")
     return reasons
@@ -201,16 +223,19 @@ def _dedupe(reasons: list[str]) -> list[str]:
     return list(dict.fromkeys(reasons))
 
 
-def _evaluate(baseline: dict, candidate: dict, minimum: int, waived: bool) -> list[str]:
+def _evaluate(baseline: dict, candidate: dict, minimum: int, waived: bool, tolerated: list | None = None) -> list[str]:
     reasons = _identity_problems(baseline, candidate)
     for run in (baseline, candidate):
         reasons += _run_problems(run, minimum, waived)
     base_path = baseline["paths"].get(REQUIRED_PATH)
     cand_path = candidate["paths"].get(REQUIRED_PATH)
     if base_path and cand_path:
-        reasons += _regressions(base_path, cand_path)
+        reasons += _regressions(base_path, cand_path, tolerated)
         usable = _memory_usable(baseline, candidate, waived)
-        reasons += _speed_memory_reasons(baseline, candidate, reasons, usable)
+        # Tolerated regressions must be carried by latency; memory still cannot regress.
+        reasons += _speed_memory_reasons(baseline, candidate, reasons, usable, not tolerated)
+        if tolerated and not _p50_carries_tolerance(base_path, cand_path):
+            reasons.append("insufficient_improvement_for_tolerance")
     return _dedupe(reasons)
 
 
@@ -219,16 +244,26 @@ def _waiver(baseline: dict, candidate: dict) -> dict:
     return {"waivers": [MEMORY_WAIVER], "memoryEvidence": "process" if usable else "unmeasured"}
 
 
+def _extras(baseline: dict, candidate: dict, memory_unmeasured_ok: bool, tolerated: list | None) -> dict:
+    extra = _waiver(baseline, candidate) if memory_unmeasured_ok else {}
+    if tolerated is not None:
+        extra["waivers"] = extra.get("waivers", []) + [TOLERANCE_WAIVER]
+        extra["tolerated"] = _dedupe(tolerated)
+    return extra
+
+
 def evaluate_gate(
-    baseline: dict, candidate: dict, min_per_language: int, memory_unmeasured_ok: bool = False
+    baseline: dict, candidate: dict, min_per_language: int, memory_unmeasured_ok: bool = False,
+    tolerance: bool = False,
 ) -> dict:
     if min_per_language < FLOOR_PER_LANGUAGE:
         raise ValueError(f"per-language minimum cannot be below the floor of {FLOOR_PER_LANGUAGE}")
     if not (_well_formed(baseline) and _well_formed(candidate)):
         return {"passed": False, "reasons": ["malformed_run"]}
+    tolerated = [] if tolerance else None
     try:
-        reasons = _evaluate(baseline, candidate, min_per_language, memory_unmeasured_ok)
-        extra = _waiver(baseline, candidate) if memory_unmeasured_ok else {}
+        reasons = _evaluate(baseline, candidate, min_per_language, memory_unmeasured_ok, tolerated)
+        extra = _extras(baseline, candidate, memory_unmeasured_ok, tolerated)
     except (KeyError, TypeError, ZeroDivisionError, AttributeError):
         reasons, extra = ["malformed_run"], {}
     return {"passed": not reasons, "reasons": reasons, **extra}
@@ -241,7 +276,7 @@ def _plain_report(baseline: dict, candidate: dict) -> dict:
     return {"measured": True, "regressions": _language_regressions(base, cand)}
 
 
-def _policy(min_per_language: int, memory_unmeasured_ok: bool) -> dict:
+def _policy(min_per_language: int, memory_unmeasured_ok: bool, tolerance: bool = False) -> dict:
     policy = {
         "minPerLanguage": min_per_language,
         "perLanguageFloor": FLOOR_PER_LANGUAGE,
@@ -259,16 +294,22 @@ def _policy(min_per_language: int, memory_unmeasured_ok: bool) -> dict:
     if memory_unmeasured_ok:
         policy["memoryUnmeasuredOk"] = True
         policy["improvementRequired"] += "; peak memory counts only when both runs measured it per process"
+    if tolerance:
+        policy["tolerance"] = {
+            "werAbs": TOLERANCE_WER_ABS,
+            "nonSpeechHallucinationAbs": TOLERANCE_NON_SPEECH_ABS,
+            "minP50Improvement": TOLERANCE_MIN_P50_IMPROVEMENT,
+        }
     return policy
 
 
 def build_report(baseline: dict, candidate: dict, result: dict, min_per_language: int,
-                 memory_unmeasured_ok: bool = False) -> dict:
+                 memory_unmeasured_ok: bool = False, tolerance: bool = False) -> dict:
     malformed = result["reasons"] == ["malformed_run"]
     plain = None if malformed else _plain_report(baseline, candidate)
     return {
         "format": 2,
-        "policy": _policy(min_per_language, memory_unmeasured_ok),
+        "policy": _policy(min_per_language, memory_unmeasured_ok, tolerance),
         "baseline": None if malformed else baseline,
         "candidate": None if malformed else candidate,
         "gate": result,

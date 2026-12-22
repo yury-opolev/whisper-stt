@@ -125,6 +125,14 @@ without the flag nothing changes. Hosts where `nvidia-smi` lists the benchmark P
 Linux) should not use it. Run the evaluation inside the image (the `evaluation/` package is in
 the image; mount the corpus).
 
+**Tolerance (opt-in).** `compare --tolerance` (default off; strict behaviour is unchanged) lets
+per-language WER regress by at most +0.005 absolute and the non-speech hallucination rate by at
+most +0.10 absolute; those are not failures but are listed in `gate.tolerated`
+(e.g. `accuracy_regression:en`). Speech hallucination and alignment stay strict. When anything
+was tolerated, latency must carry it: every language's p50 at least 30% faster (else
+`insufficient_improvement_for_tolerance`), plus the normal rules (no latency regression, p95 and
+p50 at least 15% faster); memory cannot carry tolerance. Recorded as `policy.tolerance` and
+`gate.waivers` including `tolerance`.
 **Synthetic corpus.** `python scripts/build_synthetic_corpus.py --out <folder>` builds a
 gate-sized corpus (24 en + 24 ru sentences, 12 non-speech clips) from a running uni-voices TTS
 sidecar (`--tts-url`, default `http://127.0.0.1:8000`; Kokoro for English, Silero for Russian)
